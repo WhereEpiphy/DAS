@@ -1,1446 +1,126 @@
-// ========== AI 控制器（优化版）==========
-// AI 决策：出牌、移动、攻击、技能使用
-// 支持三档难度：easy（新手）/ normal（合理）/ hard（策略+连招）
-//
-// ── 核心系统 ──
-//   1. 威胁评估（aiEvaluateThreat）：量化敌方单位危险度
-//   2. 集火系统（aiFocusTargetId）：集中火力打高威胁目标
-//   3. 组合技识别（aiDetectCombos）：识别并执行卡牌连招
-//   4. 防守意识（aiShouldProtect）：保护关键单位
-//   5. 费用规划（aiPlanMana）：为combo预留费用
-//   6. 难度分层：easy/normal/hard 有真实策略差异
 
-    // ── AI 内部状态（每回合重置）──
-    let aiFocusTargetId = null;        // 集火目标ID
-    let aiComboPlan = null;             // 当前回合的组合技计划
-    let aiReservedMana = 0;             // 预留费用（给combo组件）
-    let aiSkipAttackIds = new Set();    // 本回合跳过攻击的单位（为combo留buff）
-
-    function aiSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-
-    // ========== 难度行为参数 ==========
-    // 不同难度下的行为概率配置
-    const AI_DIFFICULTY_CONFIG = {
-        easy:   { comboRate: 0,    focusFire: false, manaPlan: false, defense: false, skillUseRate: 0.4, mistakeRate: 0.35, skipActionRate: 0.25 },
-        normal: { comboRate: 0.6,  focusFire: true,  manaPlan: false, defense: false, skillUseRate: 0.85, mistakeRate: 0.10, skipActionRate: 0.05 },
-        hard:   { comboRate: 0.9,  focusFire: true,  manaPlan: true,  defense: true,  skillUseRate: 0.95, mistakeRate: 0.02, skipActionRate: 0.0  },
-        master: { comboRate: 1.0,  focusFire: true,  manaPlan: true,  defense: true,  skillUseRate: 1.0,  mistakeRate: 0,    skipActionRate: 0.0,  predict: true }  // 大师：全参数拉满 + 敌方反击预判
-    };
-    function aiCfg() { return AI_DIFFICULTY_CONFIG[aiDifficulty] || AI_DIFFICULTY_CONFIG.normal; }
-    function aiIsMaster() { return aiDifficulty === 'master'; }
-
-    // AI 计算卡牌费用（含国王征税、狂战士等修正）
-    function aiGetCardCost(side, card) {
-        let cost = card.cost;
-        if (card.name === "狂战士") {
-            const enemyCount = gameState.units.filter(u => u.side !== side).length;
-            if (card.life + enemyCount >= 5) cost = 2;
-        }
-        cost = Math.max(0, cost + (gameState.kingCostMod[side] || 0));
-        return cost;
-    }
-
-    // ========== 威胁评估系统 ==========
-    // 评估敌方单位对己方的威胁程度，返回 0~100 分数
-    // 综合考虑：攻击力、射程、剩余攻击次数、特殊被动、距城池距离
-    function aiEvaluateThreat(unit, mySide) {
-        if (!unit || unit.life <= 0) return 0;
-        let score = 0;
-        score += unit.dmgValue * 3;                    // 攻击力权重
-        score += unit.range * 2;                       // 射程权重（远程更危险）
-        score += (unit.attacksLeftThisTurn || 0) * 5;  // 剩余攻击次数
-        score += unit.life;                            // 生命值（难杀的更持久）
-
-        // ── 特殊单位威胁加成 ──
-        if (unit.cardName === "显眼包") score += 30;    // 嘲讽必须优先处理
-        if (unit.cardName === "费机") score += 25;      // 费机持续加费不能留
-        if (unit.cardName === "武器商") score += 35;    // 武器商 combo 核心
-        if (unit.cardName === "三刀") score += 30;      // 三连击高威胁
-        if (unit.cardName === "双刀") score += 20;      // 双连击
-        if (unit.cardName === "重斧兵" && unit.superCharging) score += 40; // 蓄力中极度危险
-        if (unit.cardName === "斧兵" && unit.isCharging) score += 25;
-        if (unit.cardName === "弩手" && unit.isCharging) score += 20;
-        if (unit.cardName === "双剑" && unit.isSweepCharging) score += 30;   // 横扫蓄力
-        if (unit.cardName === "戟兵" && unit.halberdierCharging) score += 25;
-        if (unit.cardName === "国王") score += 20;      // 国王征税
-        if (unit.cardName === "参谋") score += 18;      // 参谋给对方自由移动
-        if (unit.cardName === "血舞") score += 22;      // 远程连击
-        if (unit.cardName === "公主") score += 28;      // 无限射程
-        if (unit.cardName === "爱妃") score += 15;      // 光环增伤
-        if (unit.cardName === "军营") score += 12;      // 扩展放置范围
-        if (unit.cardName === "标枪手" && (unit.spearmanCharges || 0) > 0) score += 15; // 强化普攻就绪
-        if (unit.cardName === "反击兵" && unit.braceActive) score += 18;   // 蓄势反击中（下回合爆炸）
-        if (unit.cardName === "火神" && (unit.fireGodBuffTurns || 0) > 0) score += 25; // 强化中AOE
-        if (unit.cardName === "影舞姬") score += 18;                        // 双技能+滑步
-        if (unit.cardName === "同化师") score += 20;                        // 同化共享生命
-        if (unit.cardName === "绫罗" && unit.riluoPlaced) score += 18;      // 绫罗离身难击杀
-        if (unit.cardName === "赫菲斯托斯" && (unit.hephaestusUseCount || 0) < 3) score += 16; // 方块封锁
-        // ── 悬赏机制：敌方悬赏单位击杀后有赏金收益，威胁权重提高（1/2/3/4级悬赏） ──
-        if ((unit.bountyLevel || 0) > 0) score += unit.bountyLevel * 10 + 6;
-        // 暴食者：击杀回血+物伤永久成长，威胁高
-        if (unit.cardName === "暴食者") score += 12;
-        // 护援兵：瞬移持续给同格友方和自己+2盾，辅助价值高
-        if (unit.cardName === "护援兵") score += 12;
-        // 麻木者：只掉1血极难击杀，持久骚扰
-        if (unit.cardName === "麻木者") score += 14;
-        // 枷锁猎手：自带盾+破盾绝对免疫，难处理
-        if (unit.cardName === "枷锁猎手" && (unit.shieldValue || 0) > 0) score += 10;
-
-        // ── 距离城池越近越危险 ──
-        const myCastleRow = getOwnCastleRow(mySide);
-        const distToCastle = Math.abs(unit.row - myCastleRow);
-        score += (5 - distToCastle) * 2;
-
-        // ── 已被标记/定身的单位威胁降低 ──
-        if (unit.stun > 0) score *= 0.3;               // 眩晕中威胁大减
-        if (unit.shaLinBindTurn > 0) score *= 0.7;      // 被定身威胁降低
-        if (unit.eagleEyeTurns > 0) score *= 0.5;      // 被致盲技能失效
-        if ((unit.invincibleTurns || 0) > 0) score *= 0.55;        // 无敌中（濒死状态）威胁略降
-        if ((unit.absoluteImmunityTurns || 0) > 0) score *= 0.6;   // 绝对免疫期间威胁略降
-        if (unit.weakenedTurns > 0) score *= 0.6;      // 弱化中下回合伤害无效
-
-        return Math.min(100, Math.max(0, score));
-    }
-
-    // ========== 集火目标管理 ==========
-    // 获取当前集火目标（如已死亡则重新选择威胁最高的）
-    function aiGetFocusTarget(mySide) {
-        if (aiFocusTargetId !== null) {
-            const target = gameState.units.find(u => u.id === aiFocusTargetId && u.life > 0);
-            if (target) return target;
-        }
-        const enemies = gameState.units.filter(u => u.side !== mySide && u.life > 0);
-        if (enemies.length === 0) return null;
-        enemies.sort((a, b) => aiEvaluateThreat(b, mySide) - aiEvaluateThreat(a, mySide));
-        aiFocusTargetId = enemies[0].id;
-        return enemies[0];
-    }
-
-    // ========== 攻击目标选择（升级版）==========
-    // 优先级：嘲讽强制 > 斩杀线 > 集火目标 > 威胁最高
-    function aiSelectAttackTarget(attacker, enemies) {
-        if (!enemies || enemies.length === 0) return null;
-
-        // 1. 嘲讽强制目标（显眼包）
-        const taunters = enemies.filter(e => e.cardName === "显眼包");
-        if (taunters.length > 0) {
-            // 多个嘲讽时选威胁最高的
-            taunters.sort((a, b) => aiEvaluateThreat(b, attacker.side) - aiEvaluateThreat(a, attacker.side));
-            return taunters[0];
-        }
-
-        // 2. 斩杀线：能打死的优先（选威胁最高的可击杀目标）
-        const canKill = enemies.filter(e => e.life <= aiEstimateDamage(attacker, e));
-        if (canKill.length > 0) {
-            canKill.sort((a, b) => {
-                // 悬赏单位优先击杀（有赏金收益），其次按威胁排序
-                const ba = a.bountyLevel || 0, bb = b.bountyLevel || 0;
-                if (ba !== bb) return bb - ba;
-                return aiEvaluateThreat(b, attacker.side) - aiEvaluateThreat(a, attacker.side);
-            });
-            return canKill[0];
-        }
-
-        // 3. 集火目标（如果集火目标在可攻击范围内）
-        if (aiCfg().focusFire) {
-            const focus = aiGetFocusTarget(attacker.side);
-            if (focus && enemies.some(e => e.id === focus.id)) return focus;
-        }
-
-        // 4. 威胁最高的
-        enemies.sort((a, b) => aiEvaluateThreat(b, attacker.side) - aiEvaluateThreat(a, attacker.side));
-        return enemies[0];
-    }
-
-    // ========== 组合技识别系统 ==========
-    // 检测手牌中可执行的组合技，返回计划列表
-    // 每个 combo: { type, cards, priority, execute }
-    function aiDetectCombos(side) {
-        const hand = gameState.players[side].hand;
-        const units = gameState.units.filter(u => u.side === side && u.life > 0);
-        const combos = [];
-        const cfg = aiCfg();
-
-        // ── Combo 1: 武器商 + 三刀/双刀 ──
-        // 先下武器商，同格下三刀/双刀，本回合攻击次数翻倍
-        const hasWeaponSmith = hand.find(c => c.name === "武器商" && !c.disabled);
-        const hasTripleBlade = hand.find(c => c.name === "三刀" && !c.disabled);
-        const hasDualBlade = hand.find(c => c.name === "双刀" && !c.disabled);
-        // 也检查场上是否已有武器商
-        const weaponSmithOnBoard = units.some(u => u.cardName === "武器商");
-
-        if (hasWeaponSmith && (hasTripleBlade || hasDualBlade) && Math.random() < cfg.comboRate) {
-            const partner = hasTripleBlade || hasDualBlade;
-            const partnerCost = aiGetCardCost(side, partner);
-            const smithCost = aiGetCardCost(side, hasWeaponSmith);
-            if (gameState.players[side].mana >= smithCost + partnerCost) {
-                combos.push({
-                    type: 'place_pair',
-                    name: '武器商+连击',
-                    first: { card: hasWeaponSmith, role: 'support' },
-                    second: { card: partner, role: 'attacker', sameCell: true },
-                    priority: 90
-                });
-            }
-        }
-        // 场上已有武器商 + 手牌有三刀/双刀
-        if (weaponSmithOnBoard && (hasTripleBlade || hasDualBlade) && Math.random() < cfg.comboRate) {
-            const partner = hasTripleBlade || hasDualBlade;
-            combos.push({
-                type: 'place_on_smith',
-                name: '连击+武器商',
-                card: partner,
-                priority: 75
-            });
-        }
-
-        // ── Combo 2: 费机 + 高费单位 ──
-        // 先下费机，后续回合多费用下高费卡
-        const hasFeiji = hand.find(c => c.name === "费机" && !c.disabled);
-        const hasHighCost = hand.find(c => c.cost >= 3 && !c.disabled && c.name !== "费机" && c.name !== "护盾" && c.name !== "无中生有" && c.name !== "鼠疫");
-        if (hasFeiji && hasHighCost && Math.random() < cfg.comboRate) {
-            combos.push({
-                type: 'place_first',
-                name: '费机+高费',
-                card: hasFeiji,
-                priority: 70,
-                reserveMana: 2  // 困难模式预留费用给高费卡
-            });
-        }
-
-        // ── Combo 3: 调酒师 + 高攻单位 ──
-        // 调酒师给高攻单位送酒，下次攻击翻倍
-        const hasBartender = hand.find(c => c.name === "调酒师" && !c.disabled);
-        const myAttackers = units.filter(u => u.dmgValue >= 2 && u.attacksLeftThisTurn > 0 && u.cardName !== "调酒师");
-        const hasHighAtkInHand = hand.find(c => c.dmgValue >= 2 && !c.disabled && c.name !== "调酒师");
-        if (hasBartender && (myAttackers.length > 0 || hasHighAtkInHand) && Math.random() < cfg.comboRate) {
-            combos.push({
-                type: 'bartender_buff',
-                name: '调酒师+高攻',
-                card: hasBartender,
-                priority: 65,
-                // 记录送酒目标偏好
-                buffTarget: myAttackers.length > 0
-                    ? myAttackers.sort((a, b) => b.dmgValue - a.dmgValue)[0]
-                    : null
-            });
-        }
-
-        // ── Combo 4: 骑士 vs 敌方重斧兵 ──
-        // 如果敌方有蓄力中的重斧兵，优先用骑士秒杀
-        const enemyHeavyAxeman = gameState.units.find(u =>
-            u.side !== side && u.life > 0 && u.cardName === "重斧兵" && u.superCharging);
-        const hasKnight = hand.find(c => c.name === "骑士" && !c.disabled);
-        const knightOnBoard = units.find(u => u.cardName === "骑士" && !u.knightSkillUsed && u.attacksLeftThisTurn > 0);
-        if (enemyHeavyAxeman) {
-            if (knightOnBoard) {
-                combos.push({
-                    type: 'knight_execute',
-                    name: '骑士秒杀重斧兵',
-                    unit: knightOnBoard,
-                    target: enemyHeavyAxeman,
-                    priority: 95
-                });
-            } else if (hasKnight) {
-                combos.push({
-                    type: 'place_knight',
-                    name: '下骑士针对重斧兵',
-                    card: hasKnight,
-                    priority: 85
-                });
-            }
-        }
-
-        // ── Combo 5: 骑士/技能秒杀敌方高悬赏单位（击杀获得赏金） ──
-        const enemyHighBounty = gameState.units.find(u =>
-            u.side !== side && u.life > 0 && (u.bountyLevel || 0) >= 3);
-        if (enemyHighBounty) {
-            if (knightOnBoard) {
-                combos.push({
-                    type: 'knight_execute',
-                    name: '骑士秒杀悬赏单位',
-                    unit: knightOnBoard,
-                    target: enemyHighBounty,
-                    priority: 88
-                });
-            } else if (hasKnight) {
-                combos.push({
-                    type: 'place_knight',
-                    name: '下骑士针对悬赏单位',
-                    card: hasKnight,
-                    priority: 80
-                });
-            }
-        }
-
-        // 按优先级排序
-        combos.sort((a, b) => b.priority - a.priority);
-        return combos;
-    }
-
-    // ========== 防守意识 ==========
-    // 判断某单位是否需要保护（是否被敌方高威胁单位威胁）
-    function aiShouldProtect(unit, side) {
-        if (!unit || unit.life <= 0) return false;
-        // 关键单位才保护：悬赏单位（>=2级，被移除会送对方赏金）与核心辅助
-        const keyUnits = ["费机", "武器商", "国王", "参谋", "调酒师", "鼓手"];
-        const isBountyUnit = (unit.bountyLevel || 0) >= 2;
-        if (!keyUnits.includes(unit.cardName) && !isBountyUnit) return false;
-        // 检查附近是否有能攻击到它的敌方单位
-        const enemies = gameState.units.filter(u => u.side !== side && u.life > 0 && u.attacksLeftThisTurn > 0);
-        for (let e of enemies) {
-            const dist = Math.abs(e.row - unit.row) + Math.abs(e.col - unit.col);
-            if (dist <= e.range + 1) return true;  // 可能被攻击到
-        }
-        return false;
-    }
-
-    // ========== 费用规划 ==========
-    // 困难模式：如果手牌有combo组件，预留费用
-    function aiPlanMana(side) {
-        const cfg = aiCfg();
-        if (!cfg.manaPlan) return;
-
-        const hand = gameState.players[side].hand;
-        aiReservedMana = 0;
-
-        // 如果手牌有高费卡(>=3)且没有费机，预留1费
-        const hasHighCost = hand.some(c => c.cost >= 3 && !c.disabled && c.name !== "护盾");
-        const hasFeiji = hand.some(c => c.name === "费机" && !c.disabled);
-        if (hasHighCost && !hasFeiji) {
-            aiReservedMana = 1;
-        }
-
-        // 如果手牌有combo对（武器商+三刀），预留足够费用
-        const hasWeaponSmith = hand.some(c => c.name === "武器商" && !c.disabled);
-        const hasTripleOrDual = hand.some(c => (c.name === "三刀" || c.name === "双刀") && !c.disabled);
-        if (hasWeaponSmith && hasTripleOrDual) {
-            // 确保至少留4费给combo
-            const comboCost = 2 + 3; // 武器商2 + 三刀3 (worst case)
-            if (gameState.players[side].mana >= comboCost + 1) {
-                aiReservedMana = 1; // 留1费给其他用途
-            }
-        }
-    }
-
-    // ========== 预牌堆选择（升级版）==========
-    // 根据当前局势选牌，而非固定公式
-    function aiSelectPrepoolCard(prepool) {
-        if (!prepool || prepool.length === 0) return 0;
-        const side = aiSide;
-        const cfg = aiCfg();
-
-        // 简单难度：随机选
-        if (aiDifficulty === 'easy') {
-            return Math.floor(Math.random() * prepool.length);
-        }
-
-        // 大师难度：使用手牌协同 + 牌堆知识规划
-        if (aiIsMaster()) {
-            return aiMasterSelectPrepool(side, prepool);
-        }
-
-        const enemies = gameState.units.filter(u => u.side !== side && u.life > 0);
-        const friends = gameState.units.filter(u => u.side === side && u.life > 0);
-        const myHp = gameState.players[side].hp;
-        const enemyHp = gameState.players[1 - side].hp;
-
-        let bestIdx = 0, bestScore = -Infinity;
-        for (let i = 0; i < prepool.length; i++) {
-            const c = prepool[i];
-            let s = c.dmgValue * 3 + c.life - c.cost * 2;
-
-            // 基础偏好
-            if (c.name === "军营") s += 25;
-            if (c.name === "费机") s += 20;
-            if (c.name === "护盾") s += 12;
-            if (c.name === "净化师") s += 15;
-            if (c.name === "机车党") s += 10;  // 碰撞+蓄力高速接近
-            if (c.name === "魔矢人") s += 12;  // 远程标记+增减伤
-            if (c.range >= 2) s += 5;
-
-            // ── 局势感知（normal/hard）──
-            if (cfg.focusFire) {
-                // 血量危险时优先防守卡
-                if (myHp <= 5) {
-                    if (c.name === "守卫") s += 20;
-                    if (c.name === "盾兵") s += 18;
-                    if (c.name === "护盾") s += 15;
-                    if (c.name === "旗手") s += 12;
-                }
-                // 敌人多时优先AOE/远程
-                if (enemies.length >= 4) {
-                    if (c.name === "银运") s += 15;  // AOE
-                    if (c.name === "骷髅") s += 12;  // 铺场
-                    if (c.range >= 2) s += 8;
-                }
-                // 敌人少且优势时优先进攻
-                if (enemies.length <= 2 && enemyHp <= 5) {
-                    if (c.dmgValue >= 3) s += 15;
-                    if (c.name === "骑士") s += 20;  // 斩杀
-                    if (c.name === "重斧兵") s += 18;
-                }
-                // 有combo组件时优先配套
-                const hand = gameState.players[side].hand;
-                if (hand.some(h => h.name === "武器商") && (c.name === "三刀" || c.name === "双刀")) s += 25;
-                if (hand.some(h => h.name === "三刀" || h.name === "双刀") && c.name === "武器商") s += 25;
-                if (hand.some(h => h.name === "调酒师") && c.dmgValue >= 2) s += 15;
-                if (hand.some(h => h.name === "费机") && c.cost >= 3) s += 15;
-            }
-
-            if (s > bestScore) { bestScore = s; bestIdx = i; }
-        }
-        return bestIdx;
-    }
-
-    // ========== 弃牌选择（升级版）==========
-    // 保留combo组件，丢价值最低的非关键牌
-    function aiSelectDiscard(side, newCard) {
-        const hand = gameState.players[side].hand;
-        const cfg = aiCfg();
-
-        // combo关键牌不丢
-        const keyCards = ["护盾", "武器商", "费机", "军营", "魔矢人", "炽炎射手", "琴魔", "法师", "剑客", "风女"];
-        if (cfg.manaPlan) {
-            // 困难模式更精明地保留combo对
-            const hasWeaponSmith = hand.some(c => c.name === "武器商");
-            const hasTripleOrDual = hand.some(c => c.name === "三刀" || c.name === "双刀");
-            if (hasWeaponSmith) keyCards.push("三刀", "双刀");
-            if (hasTripleOrDual) keyCards.push("武器商");
-            const hasBartender = hand.some(c => c.name === "调酒师");
-            if (hasBartender && newCard && newCard.dmgValue >= 2) keyCards.push("调酒师");
-        }
-
-        let worstIdx = -1, worstScore = Infinity;
-        for (let i = 0; i < hand.length; i++) {
-            const c = hand[i];
-            // 关键牌不丢（除非费用不够）
-            if (keyCards.includes(c.name) && gameState.players[side].mana >= c.cost) continue;
-            let s = c.dmgValue * 3 + c.life - c.cost * 2;
-            if (c.name === "军营") s += 25;
-            if (c.name === "费机") s += 20;
-            if (c.name === "武器商") s += 20;
-            if (c.name === "魔矢人") s += 12;
-            if (c.name === "炽炎射手") s += 12;  // 远程蓄力+攻速加成
-            if (c.name === "琴魔") s += 14;  // 横行AOE蓄力
-            if (c.name === "法师") s += 10;  // 弱化攻击
-            if (c.name === "剑客") s += 12;  // AOE攻击+击杀成长
-            if (c.name === "风女") s += 14;  // 远程+能量系统+自由移动
-            if (c.name === "三刀" || c.name === "双刀") s += 15;
-            if (s < worstScore) { worstScore = s; worstIdx = i; }
-        }
-        if (worstIdx === -1) worstIdx = 0;
-        return worstIdx;
-    }
-
-    // ========== 极速回合：选2张预牌 ==========
-    function aiSelectPrepoolCard2(prepool) {
-        if (!prepool || prepool.length < 2) return [0, Math.min(1, prepool.length - 1)];
-        const side = aiSide;
-        // 复用现有评分逻辑，选评分最高的2张
-        const scores = prepool.map((c, i) => {
-            let s = c.dmgValue * 3 + c.life - c.cost * 2;
-            if (c.name === "军营") s += 25;
-            if (c.name === "费机") s += 20;
-            if (c.name === "护盾") s += 12;
-            if (c.name === "净化师") s += 15;
-            if (c.name === "机车党") s += 10;
-            if (c.name === "魔矢人") s += 12;  // 远程标记+增减伤
-            if (c.name === "炽炎射手") s += 12;  // 远程蓄力+攻速加成
-            if (c.name === "琴魔") s += 14;  // 横行AOE蓄力
-            if (c.name === "法师") s += 10;  // 弱化攻击
-            if (c.range >= 2) s += 5;
-            if (aiIsMaster()) {
-                // 大师难度额外考量
-                const hand = gameState.players[side].hand;
-                if (hand.some(h => h.name === "武器商") && (c.name === "三刀" || c.name === "双刀")) s += 25;
-                if (hand.some(h => h.name === "三刀" || h.name === "双刀") && c.name === "武器商") s += 25;
-            }
-            return { idx: i, score: s };
-        });
-        scores.sort((a, b) => b.score - a.score);
-        return [scores[0].idx, scores[1].idx];
-    }
-
-    // ========== 极速回合：弃2张牌 ==========
-    function aiSelectDiscard2(side, newCards) {
-        const hand = gameState.players[side].hand;
-        const allCards = [...hand, ...newCards];
-        const keyCards = ["护盾", "武器商", "费机", "军营", "魔矢人", "炽炎射手", "琴魔", "法师", "剑客", "风女"];
-        const cfg = aiCfg();
-        if (cfg.manaPlan) {
-            const hasWeaponSmith = hand.some(c => c.name === "武器商");
-            const hasTripleOrDual = hand.some(c => c.name === "三刀" || c.name === "双刀");
-            if (hasWeaponSmith) keyCards.push("三刀", "双刀");
-            if (hasTripleOrDual) keyCards.push("武器商");
-        }
-        // 评分所有牌（含新牌），选最低分的2张弃掉
-        const scored = allCards.map((c, idx) => {
-            if (keyCards.includes(c.name) && gameState.players[side].mana >= c.cost) return { idx, score: Infinity };
-            let s = c.dmgValue * 3 + c.life - c.cost * 2;
-            if (c.name === "军营") s += 25;
-            if (c.name === "费机") s += 20;
-            if (c.name === "武器商") s += 20;
-            if (c.name === "魔矢人") s += 12;
-            if (c.name === "炽炎射手") s += 12;  // 远程蓄力+攻速加成
-            if (c.name === "琴魔") s += 14;  // 横行AOE蓄力
-            if (c.name === "法师") s += 10;  // 弱化攻击
-            if (c.name === "剑客") s += 12;  // AOE攻击+击杀成长
-            if (c.name === "风女") s += 14;  // 远程+能量系统+自由移动
-            if (c.name === "三刀" || c.name === "双刀") s += 15;
-            return { idx, score: s };
-        });
-        scored.sort((a, b) => a.score - b.score);
-        return [scored[0].idx, scored[1].idx];
-    }
-
-    // ========== 卡牌放置优先级（升级版）==========
-    function aiCardPlacePriority(card) {
-        const cfg = aiCfg();
-        let p = 0;
-        p -= card.cost * 2;
-        p += card.dmgValue * 3;
-        p += card.life;
-        if (card.name === "军营") p += 35;
-        if (card.name === "费机") p += 28;
-        if (card.name === "净化师") p += 18;
-        if (card.name === "显眼包") p += 16;
-        if (card.name === "盾兵") p += 14;
-        if (card.name === "守卫") p += 10;
-        if (card.name === "武器商") p += 22;  // combo核心提升
-        if (card.name === "三刀" || card.name === "双刀") p += 18;
-        if (card.name === "影舞姬") p += 16;
-        if (card.name === "同化师") p += 15;
-        if (card.name === "绫罗") p += 15;
-        if (card.name === "反击兵") p += 14;
-        if (card.name === "火神") p += 16;
-        if (card.name === "赫菲斯托斯") p += 15;
-        if (card.name === "机车党") p += 12;  // 碰撞+蓄力高速接近
-        if (card.name === "魔矢人") p += 14;  // 远程标记+增减伤
-        if (card.name === "炽炎射手") p += 14;  // 远程蓄力+攻速加成
-        if (card.name === "琴魔") p += 16;  // 横行AOE蓄力
-        if (card.name === "法师") p += 12;  // 弱化攻击
-        if (card.name === "剑客") p += 14;  // AOE攻击+击杀成长
-        if (card.name === "风女") p += 16;  // 远程3格+能量系统+自由移动
-        if (card.range >= 2) p += 8;
-        if (card.name === "护盾" || card.name === "无中生有" || card.name === "鼠疫") p = -1000;
-
-        // 简单难度随机不放置
-        if (aiDifficulty === 'easy' && Math.random() < cfg.skipActionRate) p = -1000;
-        return p;
-    }
-
-    // ========== 最佳放置位置（升级版）==========
-    // 增加防AOE堆叠、远程安全位、肉盾前挡策略
-    function aiFindBestPlacement(side, card) {
-        const castleRow = getOwnCastleRow(side);
-        const forward = getForwardDelta(side);
-        const belowCastleRow = castleRow + forward;
-        let validCells = [];
-        if (card.name === "军营") {
-            for (let c = 0; c < 3; c++) { validCells.push({row: castleRow, col: c}); validCells.push({row: belowCastleRow, col: c}); }
-        } else if (card.name === "稻草人") {
-            for (let c = 0; c < 3; c++) { validCells.push({row: castleRow, col: c}); validCells.push({row: belowCastleRow, col: c}); validCells.push({row: 2, col: c}); }
-        } else {
-            for (let c = 0; c < 3; c++) validCells.push({row: castleRow, col: c});
-            const barracks = gameState.units.filter(u => u.side === side && u.cardName === "军营" && u.life > 0);
-            for (let b of barracks) {
-                for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
-                    const r = b.row + dr, c = b.col + dc;
-                    if (r >= 0 && r <= 4 && c >= 0 && c <= 2 && !validCells.some(v => v.row === r && v.col === c))
-                        validCells.push({row: r, col: c});
-                }
-            }
-        }
-        let bestPos = null, bestScore = -Infinity;
-        const enemyCastleRow = side === 0 ? 0 : 4;
-        const cfg = aiCfg();
-
-        for (let cell of validCells) {
-            const { row, col } = cell;
-            const hasEnemy = gameState.units.some(u => u.row === row && u.col === col && u.side !== side && u.life > 0);
-            const canPlaceOnEnemy = ["掠影", "影舞姬", "镜中人"].includes(card.name);
-            if (hasEnemy && !canPlaceOnEnemy) continue;
-            if (card.name !== "护援兵" && card.name !== "镜中人" && !canAddUnit(row, col, side)) continue;
-            if (row === enemyCastleRow && !canPlaceOnEnemy) continue;
-
-            let score = 0;
-            // 靠前加分
-            const fwd = side === 0 ? (4 - row) : row;
-            score += fwd * 10;
-            // 同列敌人多加分（进攻向）
-            const enemyInCol = gameState.units.filter(u => u.side !== side && u.col === col && u.life > 0).length;
-            score += enemyInCol * 5;
-            // 同列友方多减分（分散站位）
-            const myUnitsInCol = gameState.units.filter(u => u.side === side && u.col === col && u.life > 0).length;
-            score -= myUnitsInCol * 3;
-            // 同格单位多减分（防AOE）
-            const unitsHere = getUnitsAt(row, col).length;
-            score -= unitsHere * 2;
-
-            // ── 位置策略升级（normal/hard）──
-            if (cfg.defense) {
-                // 远程单位（range>=2）放后方
-                if (card.range >= 2) {
-                    const backRow = side === 0 ? 4 : 0;
-                    if (row === backRow) score += 15;
-                    else if (Math.abs(row - backRow) <= 1) score += 8;
-                    else score -= 5;
-                }
-                // 肉盾单位（life>=4, dmgValue低）放前方
-                if (card.life >= 4 && card.dmgValue <= 1) {
-                    const frontRow = side === 0 ? 3 : 1;
-                    if (row === frontRow) score += 12;
-                    else if (Math.abs(row - frontRow) <= 1) score += 5;
-                }
-                // 费机/武器商等辅助放城池行
-                if (["费机", "武器商", "国王", "参谋"].includes(card.name)) {
-                    if (row === castleRow) score += 20;
-                }
-            }
-
-            // ── 大师预判：评估此位置下回合受敌方反击伤害，脆弱关键单位避开火力 ──
-            if (aiIsMaster() && (card.life <= 4 || ["费机", "武器商", "国王", "参谋", "调酒师"].includes(card.name))) {
-                const incoming = aiMasterEnhancedPredictDamage({ ...card, side }, row, col);
-                if (incoming >= 999) score -= 80;      // 骑士秒杀区绝对避让
-                else if (incoming >= card.life) score -= 40;      // 会被集火击杀的位置
-                else if (incoming > 0) score -= incoming * 5; // 受火力按伤害减分
-            }
-
-            // ── 武器商combo：优先放在已有三刀/双刀同格 ──
-            if (card.name === "武器商") {
-                const allies = getUnitsAt(row, col).filter(u => u.side === side);
-                if (allies.some(u => u.cardName === "三刀" || u.cardName === "双刀")) score += 40;
-                if (allies.some(u => u.dmgValue >= 2 && u.attacksLeftThisTurn > 0)) score += 15;
-            }
-            // 三刀/双刀combo：优先放在已有武器商同格
-            if (card.name === "三刀" || card.name === "双刀") {
-                const allies = getUnitsAt(row, col).filter(u => u.side === side);
-                if (allies.some(u => u.cardName === "武器商")) score += 40;
-            }
-
-            if (score > bestScore) { bestScore = score; bestPos = { row, col }; }
-        }
-        return bestPos;
-    }
-
-    // AI 估算伤害（简化版）
-    function aiEstimateDamage(attacker, target) {
-        let dmg = attacker.dmgValue;
-        // 弱化：本回合即时伤害无效（蓄力触发单位仍可攻击触发蓄力，但即时伤害为0）
-        if ((attacker.weakenedTurns || 0) > 0) return 0;
-        if (attacker.tempAttackBonus > 0) dmg += attacker.tempAttackBonus;
-        if (attacker.nextAttackBonus > 0) dmg += attacker.nextAttackBonus;
-        const { bonus } = applyAifeiAura(attacker, true, attacker.dmgType);
-        if (bonus > 0) dmg += bonus;
-        if (target.shaLinBindTurn > 0) dmg += 1;
-        if (target.cardName === "麻木者") dmg = 1;
-        // ── 无敌/绝对免疫：本次攻击无法造成有效生命损失 ──
-        if ((target.invincibleTurns || 0) > 0) return 0;   // 无敌最低1血，斩杀线判定无效
-        if ((target.absoluteImmunityTurns || 0) > 0) return 0;
-        // ── 旗手庇护：免疫物伤 ──
-        if ((target.flagBearerProtectTurn || 0) > 0 && attacker.dmgType === '⚔️') return 0;
-        // ── 装备系统：来源单位装备效果 ──
-        const atkEqId = attacker.equipmentId;
-        // 星痕之杖：法术伤害×1.5
-        if (atkEqId === 'starWand' && attacker.dmgType === '🔮') {
-            dmg = Math.ceil(dmg * 1.5);
-        }
-        // 妖刀：对生命<=50%的敌方物伤×2
-        if (atkEqId === 'demonBlade' && attacker.dmgType === '⚔️') {
-            const targetMaxLife = target.maxLife || target.life;
-            if (target.life <= targetMaxLife * 0.5) {
-                dmg *= 2;
-            }
-        }
-        // 凝血之刃：物伤+1
-        if (atkEqId === 'coagulationBlade' && attacker.dmgType === '⚔️') dmg += 1;
-        // ── 装备系统：目标碎镜减伤30% ──
-        if (target.pureSkyDamageReduction) {
-            dmg = Math.floor(dmg * 0.7);
-        }
-        // ── 装备系统：虚无之衣（生命上限>4时受伤-1） ──
-        if (target.equipmentId === 'voidCloak' && (target.maxLife || 0) > 4) dmg = Math.max(0, dmg - 1);
-        // 戟兵普通攻击为真伤（isUnblockable），无视护盾
-        if (attacker.cardName !== "戟兵" && target.shieldValue > 0) {
-            // 枷锁猎手：破盾触发绝对免疫且多余伤害被忽略，仅能清盾
-            if (target.cardName === "枷锁猎手") dmg = 0;
-            else dmg = Math.max(0, dmg - target.shieldValue);
-        }
-        // 反击兵蓄势护盾
-        if (attacker.cardName !== "戟兵" && (target.braceShield || 0) > 0) {
-            dmg = Math.max(0, dmg - target.braceShield);
-        }
-        // ── 装备系统：暗影纱法术护盾 ──
-        if (attacker.dmgType === '🔮' && (target.magicShieldValue || 0) > 0) {
-            dmg = Math.max(0, dmg - target.magicShieldValue);
-        }
-        return dmg;
-    }
-
-    // ========== 大师难度：敌方反击预判系统 ==========
-    // 预测某单位若位于 (row,col)，敌方下一回合能打到它的单位造成的总伤害
-    // 注意：不能读敌方 attacksLeftThisTurn/moved（描述的是敌方上一回合的残留状态）；
-    // 按敌方「下一回合」起始状态建模：attacksLeft = 1+extraAttacks，moved=false
-    function aiMasterPredictIncomingDamage(unit, row, col) {
-        let total = 0;
-        const enemies = gameState.units.filter(u => u.side !== unit.side && u.life > 0 && !u.isMirror && (u.stun || 0) <= 0 && (u.shaLinBindTurn || 0) <= 0);
-        for (let e of enemies) {
-            const dist = Math.abs(e.row - row) + Math.abs(e.col - col);
-            const eAtk = 1 + (e.extraAttacks || 0) + (e.riluoPlaced ? 1 : 0);  // 下回合攻击次数
-            if (dist <= (e.range || 1)) {
-                total += aiEstimateDamage(e, unit) * eAtk;  // 下回合可直接攻击到
-            } else if (dist <= (e.range || 1) + 1 && e.speed >= 1) {
-                total += aiEstimateDamage(e, unit);  // 移动1格后可攻击到（按1次保守估计）
-            }
-        }
-        return total;
-    }
-
-    // 大师：攻击某目标后，敌方对我方单位的反击伤害（用于评估交换是否划算）
-    function aiMasterTradeEvaluation(unit, target) {
-        // 击杀目标则无反击；否则预测目标单位下回合反击
-        if (aiEstimateDamage(unit, target) >= target.life) return { kill: true, incoming: 0, net: Infinity };
-        let incoming = 0;
-        const dist = Math.abs(target.row - unit.row) + Math.abs(target.col - unit.col);
-        const targetAtk = 1 + (target.extraAttacks || 0) + (target.riluoPlaced ? 1 : 0);
-        if (dist <= (target.range || 1)) {
-            incoming += aiEstimateDamage(target, unit) * targetAtk;
-        } else if (dist <= (target.range || 1) + 1 && target.speed >= 1) {
-            incoming += aiEstimateDamage(target, unit);
-        }
-        const dealt = aiEstimateDamage(unit, target);
-        return { kill: false, incoming, dealt, net: dealt - incoming };
-    }
-
-    // ========== 大师难度：顶级策略引擎 ==========
-    // 赋予大师 AI：节奏感知、全局行动优化、费用组合规划、手牌协同、
-    // 增强预判、情境化装备、角色特定策略
-
-    // ── 大师策略状态（每回合重置）──
-    let aiMasterPhase = 'midgame';
-    let aiMasterTempoState = 'even';
-    let aiMasterMode = 'tempo';
-    let aiMasterEnemyData = null;
-    let aiMasterCardSequence = [];
-    let aiMasterReservedMana = 0;
-
-    // ── 游戏阶段检测：开局/中盘/终盘 ──
-    function aiMasterDetectPhase(side) {
-        const turnCount = Math.floor((gameState.matchStats.turnCount || 0) / 2);
-        const myMana = gameState.players[side].mana;
-        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-        const enemyUnits = gameState.units.filter(u => u.side !== side && u.life > 0);
-        const totalUnits = myUnits.length + enemyUnits.length;
-        const myHp = gameState.players[side].hp;
-        const enemyHp = gameState.players[1 - side].hp;
-        if (turnCount <= 2 || (totalUnits <= 3 && myMana <= 5)) return 'opening';
-        if (myHp <= 4 || enemyHp <= 4 || myMana >= 12 || turnCount >= 7) return 'endgame';
-        return 'midgame';
-    }
-
-    // ── 节奏评估：优势/均势/劣势 ──
-    function aiMasterDetectTempo(side) {
-        const myHp = gameState.players[side].hp;
-        const enemyHp = gameState.players[1 - side].hp;
-        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-        const enemyUnits = gameState.units.filter(u => u.side !== side && u.life > 0);
-        const myBoardVal = myUnits.reduce((s, u) => s + u.dmgValue * 2 + u.life + (u.bountyLevel || 0) * 3, 0);
-        const enemyBoardVal = enemyUnits.reduce((s, u) => s + u.dmgValue * 2 + u.life + (u.bountyLevel || 0) * 3, 0);
-        let score = (myHp - enemyHp) * 2.5 + (myBoardVal - enemyBoardVal) + (myUnits.length - enemyUnits.length) * 3;
-        if (score >= 8) return 'ahead';
-        if (score <= -8) return 'behind';
-        return 'even';
-    }
-
-    // ── 策略选择：aggro / tempo / control / race / defend ──
-    function aiMasterSelectStrategy(side) {
-        aiMasterPhase = aiMasterDetectPhase(side);
-        aiMasterTempoState = aiMasterDetectTempo(side);
-        if (aiMasterPhase === 'opening') {
-            aiMasterMode = 'tempo';
-        } else if (aiMasterPhase === 'endgame') {
-            aiMasterMode = (aiMasterTempoState === 'behind') ? 'defend' : 'race';
-        } else {
-            if (aiMasterTempoState === 'ahead') aiMasterMode = 'aggro';
-            else if (aiMasterTempoState === 'behind') aiMasterMode = 'control';
-            else aiMasterMode = 'tempo';
-        }
-        aiMasterEnemyData = aiMasterAnalyzeEnemies(side);
-        return { phase: aiMasterPhase, tempo: aiMasterTempoState, mode: aiMasterMode };
-    }
-
-    // ── 敌方综合分析：技能威胁、危险区域、经济单位、可击杀目标 ──
-    function aiMasterAnalyzeEnemies(side) {
-        const enemies = gameState.units.filter(u => u.side !== side && u.life > 0 && !u.isMirror);
-        const fwd = getForwardDelta(side);
-        const analysis = {
-            threats: [],
-            skillThreats: [],
-            dangerZones: {},
-            economyUnits: [],
-            killable: [],
-        };
-        for (let e of enemies) {
-            const threat = aiEvaluateThreat(e, side);
-            analysis.threats.push({ unit: e, score: threat });
-            const cardDef = CARD_LIBRARY.find(c => c.name === e.cardName);
-            if (cardDef && cardDef.skill) {
-                const skDef = SKILL_DEFS[cardDef.skill];
-                const skillReady = !e.skillUsedThisTurn && e.silenced <= 0 && (e.skillCooldown || 0) <= 0 && (e.eagleEyeTurns || 0) <= 0;
-                // 骑士秒杀威胁
-                if (cardDef.skill === 'knightExecute' && !e.knightSkillUsed && e.attacksLeftThisTurn > 0) {
-                    const dangerRow = e.row + getForwardDelta(e.side);
-                    analysis.skillThreats.push({ unit: e, type: 'knightExecute', dangerRow });
-                    analysis.dangerZones[`${dangerRow},${e.col}`] = (analysis.dangerZones[`${dangerRow},${e.col}`] || 0) + 50;
-                }
-                // 塞壬拉扯威胁
-                if (cardDef.skill === 'sirenPull' && skillReady) {
-                    analysis.skillThreats.push({ unit: e, type: 'sirenPull' });
-                }
-                // 纱琳定身威胁
-                if (cardDef.skill === 'shaLinBind' && skillReady && (e.shaLinBindUses || 2) > 0) {
-                    analysis.skillThreats.push({ unit: e, type: 'shaLinBind' });
-                }
-                // 斩月标记/斩杀威胁
-                if (cardDef.skill === 'zhanYueSkill' && skillReady) {
-                    analysis.skillThreats.push({ unit: e, type: 'zhanYueSkill' });
-                }
-                // 赫菲斯托斯封锁
-                if (cardDef.skill === 'hephaestusBlock' && skillReady && (e.hephaestusUseCount || 0) < 3) {
-                    analysis.skillThreats.push({ unit: e, type: 'hephaestusBlock' });
-                }
-            }
-            if (["费机", "武器商", "国王", "参谋"].includes(e.cardName)) {
-                analysis.economyUnits.push(e);
-            }
-        }
-        // 可击杀目标
-        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-        for (let e of enemies) {
-            for (let m of myUnits) {
-                if (aiEstimateDamage(m, e) >= e.life) { analysis.killable.push(e); break; }
-            }
-        }
-        analysis.threats.sort((a, b) => b.score - a.score);
-        return analysis;
-    }
-
-    // ── 大师卡牌价值评估（情境化）──
-    function aiMasterCardValue(card, side, units) {
-        let v = card.dmgValue * 3 + card.life - card.cost * 1.5;
-        // 阶段+策略加成
-        if (aiMasterPhase === 'opening') {
-            if (card.name === "费机") v += 40;
-            if (card.name === "武器商") v += 35;
-            if (card.name === "军营") v += 30;
-            if (card.name === "国王") v += 25;
-            if (card.name === "参谋") v += 22;
-        } else if (aiMasterMode === 'aggro' || aiMasterMode === 'race') {
-            if (card.dmgValue >= 3) v += 20;
-            if (card.name === "骑士") v += 25;
-            if (card.name === "重斧兵") v += 22;
-            if (card.name === "公主") v += 18;
-            if (card.name === "三刀" || card.name === "双刀") v += 18;
-            if (card.name === "血舞") v += 16;
-        } else if (aiMasterMode === 'control' || aiMasterMode === 'defend') {
-            if (card.name === "守卫") v += 25;
-            if (card.name === "盾兵") v += 22;
-            if (card.name === "旗手") v += 20;
-            if (card.name === "显眼包") v += 18;
-            if (card.name === "净化师") v += 15;
-            if (card.name === "麻木者") v += 18;
-            if (card.name === "反击兵") v += 16;
-        }
-        // 组合协同
-        if (card.name === "武器商" && units.some(u => u.cardName === "武器商")) v -= 15;
-        const hand = gameState.players[side].hand;
-        if (card.name === "武器商" && hand.some(c => c.name === "三刀" || c.name === "双刀")) v += 25;
-        if ((card.name === "三刀" || card.name === "双刀") && (hand.some(c => c.name === "武器商") || units.some(u => u.cardName === "武器商"))) v += 28;
-        if (card.name === "费机" && hand.some(c => c.cost >= 3)) v += 18;
-        if (card.name === "调酒师" && (units.some(u => u.dmgValue >= 2) || hand.some(c => c.dmgValue >= 2))) v += 22;
-        // 预判：针对敌方威胁
-        if (aiMasterEnemyData) {
-            const enemyKnightThreat = aiMasterEnemyData.skillThreats.find(t => t.type === 'knightExecute');
-            if (enemyKnightThreat && card.name === "骑士") v += 30;
-            const topThreat = aiMasterEnemyData.threats[0];
-            if (topThreat && topThreat.score >= 60 && card.dmgValue >= 3) v += 15;
-            // 敌方有高悬赏单位时优先斩杀卡
-            const enemyBounty = aiMasterEnemyData.threats.find(t => (t.unit.bountyLevel || 0) >= 3);
-            if (enemyBounty && (card.name === "骑士" || card.dmgValue >= 4)) v += 20;
-        }
-        // 城池受威胁时优先防守
-        const myHp = gameState.players[side].hp;
-        if (myHp <= 4) {
-            if (card.name === "守卫" || card.name === "盾兵") v += 15;
-            if (card.name === "显眼包") v += 12;
-            if (card.name === "护盾") v += 14;
-        }
-        return v;
-    }
-
-    // ── 大师费用规划：枚举卡牌组合，选总价值最高方案 ──
-    function aiMasterPlanCardSequence(side) {
-        const hand = gameState.players[side].hand;
-        const mana = gameState.players[side].mana;
-        const units = gameState.units.filter(u => u.side === side && u.life > 0);
-        const playable = [];
-        for (let i = 0; i < hand.length; i++) {
-            const c = hand[i];
-            if (c.disabled) continue;
-            if (c.name === "护盾" || c.name === "无中生有" || c.name === "鼠疫") continue;
-            const cost = aiGetCardCost(side, c);
-            if (cost > mana) continue;
-            playable.push({ card: c, idx: i, cost, value: aiMasterCardValue(c, side, units) });
-        }
-        if (playable.length === 0) {
-            aiMasterCardSequence = [];
-            aiMasterReservedMana = 0;
-            return;
-        }
-        // 贪心+回溯枚举（限制 ≤5 张卡，避免组合爆炸）
-        const maxCards = Math.min(playable.length, 5);
-        let bestSeq = [], bestVal = -1;
-        function search(idx, remMana, curSeq, curVal, count) {
-            if (curVal > bestVal) { bestVal = curVal; bestSeq = curSeq.slice(); }
-            if (count >= maxCards || idx >= playable.length) return;
-            for (let j = idx; j < playable.length; j++) {
-                if (playable[j].cost <= remMana) {
-                    curSeq.push(playable[j]);
-                    search(j + 1, remMana - playable[j].cost, curSeq, curVal + playable[j].value, count + 1);
-                    curSeq.pop();
-                }
-            }
-        }
-        search(0, mana, [], 0, 0);
-        aiMasterCardSequence = bestSeq;
-        const spent = bestSeq.reduce((s, p) => s + p.cost, 0);
-        aiMasterReservedMana = 0;
-        // 手牌有高费卡未出且剩余≥2费 → 预留
-        const remaining = mana - spent;
-        if (remaining >= 2 && hand.some(c => c.cost >= 3 && !c.disabled && !bestSeq.some(p => p.card === c))) {
-            aiMasterReservedMana = Math.min(remaining, 2);
-        }
-        // 终盘 race 模式不留费
-        if (aiMasterMode === 'race') aiMasterReservedMana = 0;
-    }
-
-    // ── 大师手牌协同分析：识别组合潜力与缺件 ──
-    function aiMasterHandSynergy(side) {
-        const hand = gameState.players[side].hand;
-        const units = gameState.units.filter(u => u.side === side && u.life > 0);
-        const synergy = {
-            hasWeaponSmith: hand.some(c => c.name === "武器商") || units.some(u => u.cardName === "武器商"),
-            hasTripleBlade: hand.some(c => c.name === "三刀"),
-            hasDualBlade: hand.some(c => c.name === "双刀"),
-            hasFeiji: hand.some(c => c.name === "费机") || units.some(u => u.cardName === "费机"),
-            hasBartender: hand.some(c => c.name === "调酒师"),
-            hasHighAtk: hand.some(c => c.dmgValue >= 2) || units.some(u => u.dmgValue >= 2),
-            hasHighCost: hand.some(c => c.cost >= 3),
-            hasKnight: hand.some(c => c.name === "骑士"),
-            hasHeal: hand.some(c => c.name === "中医"),
-            hasShield: hand.some(c => c.name === "护盾"),
-            hasPurifier: hand.some(c => c.name === "净化师"),
-            // 组合完整度
-            weaponSmithComboReady: false,
-            feijiComboReady: false,
-            needsWeaponSmith: false,
-            needsTripleBlade: false,
-            needsFeiji: false,
-        };
-        const smithOnBoard = units.some(u => u.cardName === "武器商");
-        synergy.weaponSmithComboReady = (synergy.hasWeaponSmith || smithOnBoard) && (synergy.hasTripleBlade || synergy.hasDualBlade);
-        synergy.feijiComboReady = synergy.hasFeiji && synergy.hasHighCost;
-        synergy.needsWeaponSmith = (synergy.hasTripleBlade || synergy.hasDualBlade) && !synergy.hasWeaponSmith && !smithOnBoard;
-        synergy.needsTripleBlade = synergy.hasWeaponSmith && !synergy.hasTripleBlade && !synergy.hasDualBlade;
-        synergy.needsFeiji = synergy.hasHighCost && !synergy.hasFeiji;
-        return synergy;
-    }
-
-    // ── 大师预牌堆选择：基于手牌协同 + 牌堆知识 ──
-    function aiMasterSelectPrepool(side, prepool) {
-        if (!prepool || prepool.length === 0) return 0;
-        const synergy = aiMasterHandSynergy(side);
-        const myHp = gameState.players[side].hp;
-        const enemyHp = gameState.players[1 - side].hp;
-        const enemies = gameState.units.filter(u => u.side !== side && u.life > 0);
-        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-
-        // 牌堆知识：统计牌堆中各类卡的数量（用于概率评估）
-        const deck = gameState.players[side].deck || [];
-        const deckCounts = {};
-        for (let c of deck) deckCounts[c.name] = (deckCounts[c.name] || 0) + 1;
-
-        let bestIdx = 0, bestScore = -Infinity;
-        for (let i = 0; i < prepool.length; i++) {
-            const c = prepool[i];
-            let s = c.dmgValue * 3 + c.life - c.cost * 2;
-            // 基础偏好
-            if (c.name === "军营") s += 25;
-            if (c.name === "费机") s += 20;
-            if (c.name === "护盾") s += 12;
-            if (c.name === "净化师") s += 15;
-            if (c.name === "魔矢人") s += 12;  // 远程标记+增减伤
-            if (c.range >= 2) s += 5;
-            // ── 手牌协同：优先补全组合 ──
-            if (synergy.needsWeaponSmith && c.name === "武器商") s += 40;
-            if (synergy.needsTripleBlade && (c.name === "三刀" || c.name === "双刀")) s += 35;
-            if (synergy.needsFeiji && c.name === "费机") s += 30;
-            if (synergy.hasBartender && c.dmgValue >= 2) s += 20;
-            if (synergy.hasFeiji && c.cost >= 3) s += 18;
-            if (synergy.hasWeaponSmith && (c.name === "三刀" || c.name === "双刀")) s += 28;
-            // ── 策略偏好 ──
-            if (aiMasterMode === 'aggro' || aiMasterMode === 'race') {
-                if (c.dmgValue >= 3) s += 18;
-                if (c.name === "骑士") s += 22;
-                if (c.name === "公主") s += 15;
-            }
-            if (aiMasterMode === 'control' || aiMasterMode === 'defend') {
-                if (c.name === "守卫") s += 20;
-                if (c.name === "盾兵") s += 18;
-                if (c.name === "旗手") s += 16;
-                if (c.name === "显眼包") s += 14;
-                if (c.name === "麻木者") s += 16;
-            }
-            if (aiMasterPhase === 'opening') {
-                if (c.name === "费机") s += 15;
-                if (c.name === "武器商") s += 12;
-                if (c.name === "军营") s += 10;
-            }
-            // ── 局势感知 ──
-            if (myHp <= 5) {
-                if (c.name === "守卫" || c.name === "盾兵") s += 18;
-                if (c.name === "护盾") s += 14;
-                if (c.name === "旗手") s += 12;
-            }
-            if (enemies.length >= 4) {
-                if (c.name === "银运") s += 15;
-                if (c.range >= 2) s += 8;
-            }
-            if (enemies.length <= 2 && enemyHp <= 5) {
-                if (c.dmgValue >= 3) s += 18;
-                if (c.name === "骑士") s += 20;
-            }
-            // ── 预判：敌方威胁针对 ──
-            if (aiMasterEnemyData) {
-                const enemyKnight = aiMasterEnemyData.skillThreats.find(t => t.type === 'knightExecute');
-                if (enemyKnight && c.name === "骑士") s += 25;
-                const enemyHighThreat = aiMasterEnemyData.threats[0];
-                if (enemyHighThreat && enemyHighThreat.score >= 55 && c.dmgValue >= 3) s += 12;
-            }
-            // ── 牌堆知识：如果牌堆中已有同类卡，降低优先级（避免重复）──
-            if (deckCounts[c.name] && deckCounts[c.name] >= 2) s -= 5;
-            // 已有同类场上单位时不重复
-            if (myUnits.some(u => u.cardName === c.name) && c.grade === 1) s -= 8;
-            if (s > bestScore) { bestScore = s; bestIdx = i; }
-        }
-        return bestIdx;
-    }
-
-    // ── 大师增强预判：考虑敌方技能的复合伤害预测 ──
-    function aiMasterEnhancedPredictDamage(unit, row, col) {
-        let total = aiMasterPredictIncomingDamage(unit, row, col);
-        if (!aiMasterEnemyData) return total;
-        // 骑士秒杀预判：高价值单位不进入敌方骑士前方
-        for (let t of aiMasterEnemyData.skillThreats) {
-            if (t.type === 'knightExecute') {
-                if (t.dangerRow === row && t.unit.col === col) {
-                    // 如果该单位生命>2 或 高价值，骑士秒杀威胁极大
-                    const unitValue = unit.dmgValue * 2 + unit.life + (unit.bountyLevel || 0) * 5;
-                    if (unitValue >= 8) total += 999; // 绝对避免
-                    else total += 50;
-                }
-            }
-        }
-        return total;
-    }
-
-    // ── 大师全局行动评估：为每个单位评估所有行动并排序 ──
-    function aiMasterEvaluateAllActions(side) {
-        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-        const actions = [];
-        const specialAttackers = ["镜中人", "旋斧人", "双剑", "大力士", "掠影"];
-        for (let unit of myUnits) {
-            if (unit.stun > 0 || unit.isCharging || unit.superCharging || unit.isSweepCharging || unit.motCharging) continue;
-            // 攻击行动（琴魔/炽炎射手蓄力中或琴魔释放回合不能攻击，但仍可移动）
-            const cantAttack = unit.qinmoCharging || unit.qinmoReleaseTurn || unit.blazeCharging;
-            if (!cantAttack && unit.attacksLeftThisTurn > 0) {
-                const atkVal = aiMasterScoreAttack(unit, side);
-                if (atkVal !== null) {
-                    actions.push({ unit, type: 'attack', value: atkVal.value, target: atkVal.target });
-                } else if (specialAttackers.includes(unit.cardName)) {
-                    // 特殊攻击模式单位：标准评估可能遗漏，给予保底攻击价值
-                    const enemySide = 1 - side;
-                    const hasNearbyEnemy = gameState.units.some(u => u.side === enemySide && u.life > 0 && !u.isMirror &&
-                        Math.abs(u.row - unit.row) <= 2 && Math.abs(u.col - unit.col) <= 2);
-                    if (hasNearbyEnemy) {
-                        actions.push({ unit, type: 'attack', value: 15, target: null });
-                    }
-                }
-            }
-            // 技能行动（骑士优先用技能秒杀）
-            const cardDef = CARD_LIBRARY.find(c => c.name === unit.cardName);
-            if (cardDef && cardDef.skill && !unit.skillUsedThisTurn && !unit._aiSkillTried && unit.silenced <= 0 && unit.skillCooldown <= 0 && (unit.eagleEyeTurns || 0) <= 0) {
-                const skVal = aiMasterScoreSkill(unit, side, cardDef.skill);
-                if (skVal !== null) actions.push({ unit, type: 'skill', value: skVal.value, detail: skVal });
-            }
-            // 移动行动
-            if (!unit.moved && ((unit.movesLeftThisTurn || 0) > 0 || (unit.cardName === "风女" && unit.windGirlFreeMoveAvailable && !unit.windGirlFreeMoveUsed))) {
-                const movVal = aiMasterScoreMove(unit, side);
-                if (movVal !== null) actions.push({ unit, type: 'move', value: movVal.value, target: movVal.target });
-            }
-        }
-        actions.sort((a, b) => b.value - a.value);
-        return actions;
-    }
-
-    // ── 攻击价值评分 ──
-    function aiMasterScoreAttack(unit, side) {
-        const enemySide = 1 - side;
-        const forward = getForwardDelta(side);
-        let enemies = [];
-        const isWide = unit.cardName === "双刀" || unit.cardName === "三刀";
-        if (isWide) {
-            const frontRow = unit.row + forward;
-            if (frontRow >= 0 && frontRow <= 4) enemies = gameState.units.filter(u => u.side === enemySide && u.life > 0 && u.row === frontRow);
-        } else {
-            for (let e of gameState.units) {
-                if (e.side !== enemySide || e.life <= 0 || e.col !== unit.col || e.isMirror) continue;
-                const dist = (e.row - unit.row) * forward;
-                if (dist < 0) continue;
-                if (dist === 0) { enemies.push(e); continue; }
-                if (dist <= unit.range) {
-                    if (unit.cardName !== "掠影" && unit.cardName !== "剑客") {
-                        let blocked = false;
-                        for (let r = unit.row + forward; r !== e.row; r += forward)
-                            if (gameState.units.some(u => u.col === unit.col && u.row === r && u.side === enemySide && u.life > 0)) { blocked = true; break; }
-                        if (blocked) continue;
-                    }
-                    enemies.push(e);
-                }
-            }
-        }
-        getUnitsAt(unit.row, unit.col).filter(u => u.side !== side && u.life > 0).forEach(e => { if (!enemies.includes(e)) enemies.push(e); });
-        // 无可攻击敌方单位时，检查是否可攻击城池
-        if (enemies.length === 0) {
-            if (canAttackBase(unit)) {
-                const enemyHp = gameState.players[enemySide].hp;
-                let value = unit.dmgValue * 5 + (aiMasterMode === 'race' ? 20 : 0);
-                if (enemyHp <= unit.dmgValue) value += 100; // 致命一击
-                return { value, target: null };
-            }
-            return null;
-        }
-        let target = aiSelectAttackTarget(unit, enemies);
-        if (!target) return null;
-        // 大师交换评估
-        if (aiIsMaster()) {
-            const trade = aiMasterTradeEvaluation(unit, target);
-            if (!trade.kill && trade.incoming > 0 && trade.dealt < trade.incoming && unit.life - trade.incoming <= 0) {
-                let bestAlt = null, bestNet = -Infinity;
-                for (let e of enemies) {
-                    if (e.id === target.id) continue;
-                    const t2 = aiMasterTradeEvaluation(unit, e);
-                    const net = t2.kill ? 1000 : t2.dealt - t2.incoming;
-                    if (net > bestNet) { bestNet = net; bestAlt = e; }
-                }
-                if (bestAlt && bestNet > trade.dealt - trade.incoming) target = bestAlt;
-            }
-        }
-        const dmg = aiEstimateDamage(unit, target);
-        let value = dmg * 4;
-        if (dmg >= target.life) value += 35 + (target.bountyLevel || 0) * 12; // 击杀加成
-        if ((target.bountyLevel || 0) >= 2) value += 15;
-        // 斧兵/弩手/重斧兵/双剑：被弱化时仍可通过攻击触发蓄力（即时伤害为0但蓄力有价值）
-        if ((unit.weakenedTurns || 0) > 0 && ["斧兵", "弩手", "重斧兵", "双剑"].includes(unit.cardName)) {
-            value += unit.dmgValue * 3;
-        }
-        // 剑客AOE：同列范围内每个额外敌人+8价值
-        if (unit.cardName === "剑客") {
-            const aoeCount = gameState.units.filter(u => u.side === enemySide && u.life > 0 && u.col === unit.col && u.id !== target.id &&
-                (u.row - unit.row) * forward >= 1 && (u.row - unit.row) * forward <= unit.range).length;
-            value += aoeCount * 8;
-        }
-        if (value <= 0) return null;
-        return { value, target };
-    }
-
-    // ── 技能价值评分 ──
-    function aiMasterScoreSkill(unit, side, sk) {
-        const cfg = aiCfg();
-        if (Math.random() > cfg.skillUseRate) return null;
-        const enemyAlive = gameState.units.filter(u => u.side !== side && u.life > 0);
-        // 骑士秒杀：高价值目标时使用
-        if (sk === 'knightExecute') {
-            const forward = getForwardDelta(side);
-            const front = enemyAlive.find(e => e.row === unit.row + forward && e.col === unit.col);
-            if (!front) return null;
-            if ((front.invincibleTurns || 0) > 0 || (front.absoluteImmunityTurns || 0) > 0) return null;
-            const val = 30 + (front.life * 4) + (front.dmgValue * 3) + ((front.bountyLevel || 0) * 15);
-            if (front.life <= 2 && front.dmgValue <= 1 && (front.bountyLevel || 0) === 0) return null;
-            return { value: val, skill: sk };
-        }
-        // 标枪手突刺
-        if (sk === 'spearmanThrust') {
-            if ((unit.spearmanCharges || 0) <= 0 || unit.attacksLeftThisTurn <= 0) return null;
-            const forward = getForwardDelta(side);
-            const frontRow = unit.row + forward;
-            if (frontRow < 0 || frontRow > 4) return null;
-            const hasEnemy = gameState.units.some(u => u.row === frontRow && u.col === unit.col && u.side !== side && u.life > 0);
-            if (!hasEnemy && frontRow !== (side === 0 ? 0 : 4)) return null;
-            return { value: 25, skill: sk };
-        }
-        // 机车党蓄力
-        if (sk === 'motorcyclistCharge') {
-            if (unit.motCharging || unit.motReleaseTurn || unit.moved) return null;
-            const nearEnemy = gameState.units.some(u => u.side !== side && u.life > 0 && Math.abs(u.row - unit.row) + Math.abs(u.col - unit.col) <= 2);
-            if (nearEnemy) return null;
-            return { value: aiMasterPhase === 'opening' ? 20 : 12, skill: sk };
-        }
-        // 炽炎射手蓄力
-        if (sk === 'blazeArcherCharge') {
-            if (unit.blazeCharging || unit.blazeReleaseTurn) return null;
-            const enemies = gameState.units.filter(u => u.side !== side && u.life > 0);
-            if (enemies.length === 0) return null;
-            return { value: aiMasterPhase === 'opening' ? 18 : 14, skill: sk };
-        }
-        // 琴魔蓄力横行
-        if (sk === 'qinmoCharge') {
-            if (unit.qinmoCharging || unit.qinmoReleaseTurn) return null;
-            const enemies = gameState.units.filter(u => u.side !== side && u.life > 0);
-            if (enemies.length === 0) return null;
-            // 评分基于横行中敌人最多的行
-            const rowCounts = [0,0,0,0,0];
-            for (const e of enemies) rowCounts[e.row]++;
-            const maxInRow = Math.max(...rowCounts);
-            if (maxInRow === 0) return null;
-            return { value: 15 + maxInRow * 8, skill: sk };
-        }
-        // 风女技能（二选一）
-        if (sk === 'windGirlSkill') {
-            if (unit.windGirlSkillUsedThisTurn) return null;
-            const energy = unit.windGirlEnergy || 0;
-            const forward = getForwardDelta(side);
-            const enemies = gameState.units.filter(u => u.side !== side && u.life > 0 && !u.isMirror && u.col === unit.col && (u.row - unit.row) * forward >= 1 && (u.row - unit.row) * forward <= 3);
-            const canAttack = enemies.length > 0 || canAttackBase(unit);
-            // 风暴冲击：有敌人时造成AOE伤害+1能量
-            if (enemies.length > 0) {
-                const nearestRow = enemies.reduce((min, e) => Math.min((e.row - unit.row) * forward, min), Infinity);
-                const targetsAtNearest = enemies.filter(e => (e.row - unit.row) * forward === nearestRow).length;
-                const stormValue = 15 + targetsAtNearest * 6;
-                if (energy > 0 && canAttack) return { value: Math.max(stormValue, 20 + energy * 5), skill: sk };
-                return { value: stormValue, skill: sk };
-            }
-            // 能量爆发：有可攻击目标时才使用
-            if (energy > 0 && canAttack) return { value: 20 + energy * 5, skill: sk };
-            return null;
-        }
-        // 调酒师送酒
-        if (sk === 'bartenderBuff') {
-            const friendAlive = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id);
-            if (!friendAlive.some(u => u.dmgValue >= 2 && u.life > 1)) return null;
-            return { value: 28, skill: sk };
-        }
-        // 纱琳定身
-        if (sk === 'shaLinBind') {
-            if (enemyAlive.length === 0) return null;
-            const topThreat = aiMasterEnemyData && aiMasterEnemyData.threats[0];
-            if (topThreat && topThreat.score >= 50) return { value: 30 + topThreat.score * 0.3, skill: sk };
-            return { value: 18, skill: sk };
-        }
-        // 中医治疗
-        if (sk === 'zhongyiHeal') {
-            const friendAlive = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id);
-            const wounded = friendAlive.filter(u => u.life < (u.maxLife || u.life) && u.cardName !== "麻木者" && !u.noHeal);
-            if (wounded.length === 0) return null;
-            const mostWounded = wounded.sort((a, b) => a.life - b.life)[0];
-            return { value: 20 + Math.min(20, (mostWounded.maxLife || 3) - mostWounded.life), skill: sk };
-        }
-        // 斩月标记/斩杀
-        if (sk === 'zhanYueSkill') {
-            if (enemyAlive.length === 0) return null;
-            const marked = enemyAlive.filter(e => (gameState.zhanYueMarkedEnemyIds || []).includes(e.id));
-            const killable = marked.filter(e => e.life <= 2);
-            if (killable.length > 0) return { value: 35 + killable.length * 8, skill: sk };
-            return { value: 15, skill: sk };
-        }
-        // 护援兵瞬移
-        if (sk === 'huYuanBingTeleport') {
-            const friendAlive = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id);
-            if (friendAlive.length === 0) return null;
-            // 同格友方越多价值越高（每个+2盾）
-            const alliesSameCell = friendAlive.filter(u => u.row === unit.row && u.col === unit.col).length;
-            return { value: 22 + alliesSameCell * 6, skill: sk };
-        }
-        // 反击兵蓄势：附近有敌方时蓄势（下回合爆炸伤害）
-        if (sk === 'counterBrace') {
-            const nearEnemy = gameState.units.some(u => u.side !== side && u.life > 0 &&
-                Math.abs(u.row - unit.row) + Math.abs(u.col - unit.col) <= 2);
-            if (!nearEnemy) return null;
-            return { value: aiMasterMode === 'control' || aiMasterMode === 'defend' ? 26 : 18, skill: sk };
-        }
-        // 塞壬拉扯：拉敌方高威胁单位过来集火
-        if (sk === 'sirenPull') {
-            if (enemyAlive.length === 0) return null;
-            const pullable = enemyAlive.filter(e => canSirenPullTarget(unit, e));
-            if (pullable.length === 0) return null;
-            // 拉高威胁/高悬赏单位价值高
-            const best = pullable.sort((a, b) => aiEvaluateThreat(b, side) - aiEvaluateThreat(a, side))[0];
-            const val = 20 + aiEvaluateThreat(best, side) * 0.2 + (best.bountyLevel || 0) * 5;
-            return { value: val, skill: sk };
-        }
-        // 魔女增益：给高攻友方加伤害转移
-        if (sk === 'witchBuff') {
-            const friendAlive = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id);
-            const nearby = friendAlive.filter(u => Math.abs(u.row - unit.row) <= 1 && Math.abs(u.col - unit.col) <= 1);
-            if (nearby.length === 0) return null;
-            const best = nearby.sort((a, b) => b.dmgValue - a.dmgValue)[0];
-            return { value: 18 + best.dmgValue * 2, skill: sk };
-        }
-        // 赫菲斯托斯方块：封锁敌方关键位置
-        if (sk === 'hephaestusBlock') {
-            if ((unit.hephaestusUseCount || 0) >= 3) return null;
-            // 敌方有近战单位时价值高
-            const enemyMelee = enemyAlive.filter(e => e.range <= 1);
-            if (enemyMelee.length === 0) return null;
-            return { value: 16 + enemyMelee.length * 3, skill: sk };
-        }
-        // 弱化师：弱化高威胁敌方单位
-        if (sk === 'weakenerSkill') {
-            if (enemyAlive.length === 0) return null;
-            const topThreat = aiMasterEnemyData && aiMasterEnemyData.threats[0];
-            if (topThreat && topThreat.score >= 50) return { value: 25 + topThreat.score * 0.2, skill: sk };
-            return { value: 16, skill: sk };
-        }
-        // 鹰眼致盲：致盲高威胁敌方
-        if (sk === 'eagleEyeSkill') {
-            if (enemyAlive.length === 0) return null;
-            const topThreat = aiMasterEnemyData && aiMasterEnemyData.threats[0];
-            if (topThreat && topThreat.score >= 45) return { value: 22 + topThreat.score * 0.15, skill: sk };
-            return { value: 14, skill: sk };
-        }
-        // 鼓手/号角兵：给高攻友方加buff
-        if (sk === 'drummerBuff' || sk === 'hornSoldierBuff') {
-            const friendAlive = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id);
-            if (!friendAlive.some(u => u.dmgValue >= 2)) return null;
-            return { value: 20, skill: sk };
-        }
-        // 旗手免伤：保护被威胁的关键单位
-        if (sk === 'flagBearerBuff') {
-            const friendAlive = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id);
-            const threatened = friendAlive.filter(u => aiShouldProtect(u, side));
-            if (threatened.length === 0) return null;
-            return { value: 24, skill: sk };
-        }
-        // 通用技能评分
-        const def = SKILL_DEFS[sk];
-        if (!def) return null;
-        if (def.targetType === "enemy" && enemyAlive.length === 0) return null;
-        // 评估技能通用价值
-        let val = 15;
-        if (def.targetType === "friendly") val = 18;
-        if (def.targetType === "self") val = 12;
-        return { value: val, skill: sk };
-    }
-
-    // ── 移动价值评分 ──
-    function aiMasterScoreMove(unit, side) {
-        const forward = getForwardDelta(side);
-        const tr = unit.row + forward;
-        if (tr < 0 || tr > 4) return null;
-        const sideLimit = side === 0 ? tr < 1 : tr > 3;
-        if (sideLimit) return null;
-        const hasEnemy = gameState.units.some(u => u.row === tr && u.col === unit.col && u.side !== side && u.life > 0 && u.cardName !== "掠影");
-        const canEnter = unit.cardName === "机车党" ? canAddUnit(tr, unit.col, side) : (!hasEnemy && canAddUnit(tr, unit.col, side));
-        if (!canEnter) return null;
-        // 预判受击
-        const incoming = aiMasterEnhancedPredictDamage(unit, tr, unit.col);
-        if (incoming >= 999) return null; // 骑士秒杀区绝对避让
-        if (incoming >= unit.life && unit.dmgValue < 3) return null;
-        // 计算移动价值：靠近敌方城池 + 靠近目标
-        const enemyCastleRow = side === 0 ? 0 : 4;
-        const distToEnemyCastle = Math.abs(tr - enemyCastleRow);
-        let value = (5 - distToEnemyCastle) * 3;
-        // 靠近可攻击目标
-        const enemies = gameState.units.filter(u => u.side !== side && u.life > 0);
-        if (enemies.length > 0) {
-            const minEnemyDist = Math.min(...enemies.map(e => Math.abs(e.row - tr) + Math.abs(e.col - unit.col)));
-            if (minEnemyDist <= unit.range) value += 15; // 移动后可攻击
-            else if (minEnemyDist <= unit.range + 1) value += 8;
-        }
-        // 防守：关键单位受威胁时挡位
-        if (aiMasterMode === 'control' || aiMasterMode === 'defend') {
-            const keyAllies = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id &&
-                (["费机", "武器商", "国王", "参谋"].includes(u.cardName) || (u.bountyLevel || 0) >= 2));
-            for (let ally of keyAllies) {
-                if (aiShouldProtect(ally, side)) {
-                    const blockRow = ally.row + forward;
-                    if (blockRow === tr && ally.col === unit.col) value += 25;
-                }
-            }
-        }
-        // race 模式优先推进
-        if (aiMasterMode === 'race') value += 10;
-        if (value <= 0) return null;
-        return { value, target: { row: tr, col: unit.col } };
-    }
-
-    // ── 大师情境化装备评估 ──
-    function aiMasterEquipmentValue(eqDef, side) {
-        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-        const hasMage = myUnits.some(u => u.dmgType === '🔮' && u.dmgValue >= 2);
-        const hasPhysDps = myUnits.some(u => u.dmgType === '⚔️' && u.dmgValue >= 3);
-        const hasKeyUnit = myUnits.some(u => ["费机", "武器商", "国王", "重斧兵", "骑士"].includes(u.cardName));
-        const hasHighLife = myUnits.some(u => u.life >= 5);
-        let v = aiEquipmentValue(eqDef); // 基础价值
-        // 法伤装备：只有有法师时才有价值
-        if (eqDef.id === 'starWand') v = hasMage ? 80 : 20;
-        // 物伤装备：有高攻物伤单位时加分
-        if (["demonBlade", "coagulationBlade", "brokenSpine", "lightningDagger"].includes(eqDef.id)) {
-            v = hasPhysDps ? v + 10 : v - 15;
-        }
-        // 复活甲：有关键单位时高价值
-        if (eqDef.id === 'reviveArmor') v = hasKeyUnit ? 100 : 60;
-        // 攻速装备：有高攻单位时高价值
-        if (eqDef.id === 'eagleFeather') v = hasPhysDps ? 75 : 40;
-        // 生命装备：有高生命单位时高价值
-        if (eqDef.id === 'sweetSpring') v = hasHighLife ? 55 : 30;
-        // 防御装备：劣势时价值更高
-        if (["pureSky", "voidCloak", "amulet"].includes(eqDef.id)) {
-            if (aiMasterMode === 'control' || aiMasterMode === 'defend') v += 12;
-        }
-        // 进攻装备：优势时价值更高
-        if (["demonBlade", "bloodRing", "brokenSpine"].includes(eqDef.id)) {
-            if (aiMasterMode === 'aggro' || aiMasterMode === 'race') v += 8;
-        }
-        return v;
+    // v18.96：单位当前攻击射程（天秤座按双方存活单位数动态 1/2/3）——AI 目标/威胁判定与引擎/UI 同源
+    function aiUnitRange(u) {
+        if (typeof getEffectiveAttackRange === 'function') return getEffectiveAttackRange(u);
+        return (u && u.range) || 0;
     }
 
     // ========== AI 尝试攻击（升级版）==========
     // 使用威胁评估 + 集火 + 斩杀线选择目标
-    async function aiTryAttack(unit, myGameId) {
+    async function aiTryAttack(unit, myGameId, opts = {}) {
         const side = unit.side;
         const enemySide = 1 - side;
-        // 大力士：可攻击前一格或后一格同列的敌人（含摔投）
+        const preferredTarget = opts.preferredTarget || null;
+        // v17.75：没有任何攻击能力的单位（守卫/显眼包/稻草人/牧师/护援兵/白羊座/机车党/炸弹兵…）
+        // 一律不进入攻击尝试。以前同格或同列有敌人时仍会选到目标 → performAttack 内部拒绝，
+        // 但本函数照样 return true，aiUseUnits 认为「已行动」→ 同一单位被反复重试
+        // （最多 35 轮、每轮还有 aiSleep），表现为「AI 一直用无攻击能力的单位打同格敌人、浪费时间」。
+        if (!hasAttackAbility(unit)) return false;
+        // 燕隼（v18.97）：曼哈顿≤2 位移横扫 + 击杀续攻加盾 —— 专用分支（不走通用同列/就近/本体判定）
+        if (unit.cardName === "燕隼") {
+            if ((unit.attacksLeftThisTurn || 0) <= 0) return false;
+            const ysEnemySide = 1 - side;
+            const ysCastleRow = side === SIDE_PLAYER0 ? 0 : 4;
+            const ysFrontRow = side === SIDE_PLAYER0 ? 1 : 3;
+            const ysEnemies = gameState.units.filter(u => u.side === ysEnemySide && u.life > 0 && !u.isMirror && !u.pendingRevive && !isPisces(u)
+                && Math.abs(u.row - unit.row) + Math.abs(u.col - unit.col) <= 2);
+            // 本体候选：仅城下可打本体，且只打该城下对应（同列）城池格
+            let ysBaseCol = -1;
+            if (unit.row === ysFrontRow) {
+                const defender = gameState.units.some(u => u.row === ysCastleRow && u.col === unit.col && u.side === ysEnemySide && u.life > 0 && !u.pendingRevive && !u.isMirror && !isPisces(u));
+                if (!defender) ysBaseCol = unit.col;
+            }
+            const ysCanBase = ysBaseCol >= 0 && (unit.weakenedTurns || 0) <= 0;
+            // 本体斩杀：能一击拆城优先
+            if (ysCanBase && gameState.players[ysEnemySide].hp <= getEffectiveAttackDmg(unit)) {
+                if (aiGameId !== myGameId) return false;
+                const bok = await performYanSunBaseAttack(unit, ysBaseCol);
+                recheckAllWeaponSmithBuffs();
+                return bok !== false;
+            }
+            // 按格评估 AOE 收益（击杀/命中/伤害/悬赏 − 位移落点雷/白羊风险）
+            const ysCells = [];
+            for (const e of ysEnemies) if (!ysCells.some(c => c.row === e.row && c.col === e.col)) ysCells.push({ row: e.row, col: e.col });
+            let bestScore = -Infinity, bestTarget = null;
+            for (const cell of ysCells) {
+                const occupants = ysEnemies.filter(e => e.row === cell.row && e.col === cell.col);
+                let kills = 0, dmgSum = 0, bounty = 0;
+                for (const e of occupants) {
+                    const d = aiEstimateDamage(unit, e);
+                    dmgSum += Math.min(d, e.life);
+                    if (d >= e.life) kills++;
+                    bounty += (e.bountyLevel || 0);
+                }
+                const destRow = cell.row === ysCastleRow ? ysFrontRow : cell.row;
+                let risk = 0;
+                if ((gameState.mineCells || []).some(m => m.row === destRow && m.col === cell.col && m.side !== side && m.ready)) risk += 4;
+                if (gameState.units.some(u => u.cardName === "白羊座" && u.side === ysEnemySide && u.life > 0 && (u.nativeShieldValue || 0) > 0 && u.row === destRow && u.col === cell.col)) risk += 3;
+                const score = kills * 40 + dmgSum * 4 + occupants.length * 3 + bounty * 6 - risk * 5;
+                if (score > bestScore) { bestScore = score; bestTarget = occupants[0]; }
+            }
+            const ysBaseScore = ysCanBase ? getEffectiveAttackDmg(unit) * 5 : -Infinity;
+            if (aiDifficulty === 'easy' && Math.random() < aiCfg().skipActionRate) return false;
+            if (aiGameId !== myGameId) return false;
+            if (bestTarget && bestScore >= ysBaseScore) {
+                if (consumeNerdJamPending(unit, "攻击")) return true;
+                const ok = await performYanSunAttack(unit, bestTarget);
+                recheckAllWeaponSmithBuffs();
+                return ok !== false;
+            }
+            if (ysCanBase) {
+                const ok = await performYanSunBaseAttack(unit, ysBaseCol);
+                recheckAllWeaponSmithBuffs();
+                return ok !== false;
+            }
+            return false;
+        }
+        // v17.89：大师行动表已评估为「攻城」时强制执行，避免执行层又改打单位
+        if (opts.forceBase && canAttackBase(unit) && unit.cardName !== "掠影") {
+            await attackBase(unit);
+            return true;
+        }
+        // v17.89：所有难度先做本体斩杀检测——能一击拆城时不应先去打一个可击杀小兵（即使行动表给的是击杀目标）
+        if (canAttackBase(unit) && unit.cardName !== "掠影" && (unit.weakenedTurns || 0) <= 0
+            && !["斧兵", "弩手", "重斧兵"].includes(unit.cardName)) {
+            const baseDmg = getEffectiveAttackDmg(unit);
+            if (gameState.players[enemySide].hp <= baseDmg) {
+                await attackBase(unit);
+                return true;
+            }
+        }
+        // v17.91 Batch 2：master/expert 终局攻城计划——本回合可用总攻城伤害已足够拆城时，所有能攻城的单位直接攻城
+        if (aiMasterPlusEnabled() && aiMasterPlusFinish && (typeof window === 'undefined' || window.__aiMasterFinish !== false)
+            && (unit.attacksLeftThisTurn || 0) > 0 && canAttackBase(unit) && unit.cardName !== "掠影"
+            && (unit.weakenedTurns || 0) <= 0 && !["斧兵", "弩手", "重斧兵"].includes(unit.cardName)) {
+            await attackBase(unit);
+            return true;
+        }
+        // v17.94 Batch 5：race 模式优先本体
+        if (aiMasterStrategyEnabled() && aiMasterPlanMode === 'race'
+            && canAttackBase(unit) && unit.cardName !== "掠影" && (unit.weakenedTurns || 0) <= 0
+            && !["斧兵", "弩手", "重斧兵"].includes(unit.cardName)) {
+            await attackBase(unit);
+            return true;
+        }
+        // 大力士：可攻击前一格或后一格同列的敌人（含摔投）；没有这种目标时继续走本体攻击
         if (unit.cardName === "大力士") {
             const candidates = gameState.units.filter(u =>
                 u.side === enemySide && u.life > 0 && u.col === unit.col &&
                 Math.abs(u.row - unit.row) === 1
             );
-            if (candidates.length === 0) return false;
-            const cfg = aiCfg();
-            if (aiDifficulty === 'easy' && Math.random() < cfg.skipActionRate) return false;
-            if (aiGameId !== myGameId) return false;
-            if (gameState.nerdJamPending[unit.side]) {
-                gameState.nerdJamPending[unit.side] = false;
-                addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的攻击被无效化`, `🤖 👓 Action Jam! ${unit.cardName} 's attack was negated`));
-                renderUI(); return true;
+            if (candidates.length > 0) {
+                const cfg = aiCfg();
+                if (aiDifficulty === 'easy' && Math.random() < cfg.skipActionRate) return false;
+                if (aiGameId !== myGameId) return false;
+                // 四眼仔干扰：统一走 consumeNerdJamPending（会消耗攻击次数，避免无效化后循环重试）
+                if (consumeNerdJamPending(unit, "攻击")) return true;
+                const target = aiSelectAttackTarget(unit, candidates);
+                if (!target) return false;
+                // v17.75：按 performAttack 的真实结果返回，被内部拒绝时不当作「已行动」（否则会反复重试）
+                const hercOk = await performAttack(unit, target);
+                recheckAllWeaponSmithBuffs();
+                return hercOk !== false;
             }
-            const target = aiSelectAttackTarget(unit, candidates);
-            if (!target) return false;
-            await performAttack(unit, target);
-            recheckAllWeaponSmithBuffs();
-            return true;
         }
         // 镜中人：AOE攻击（选中自身格或相邻格，镜像对称再打一次）
         if (unit.cardName === "镜中人") {
@@ -1454,29 +134,22 @@
             }
             if (!bestCell) return false;
             if (aiGameId !== myGameId) return false;
-            if (gameState.nerdJamPending[unit.side]) {
-                gameState.nerdJamPending[unit.side] = false;
-                addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的攻击被无效化`, `🤖 👓 Action Jam! ${unit.cardName} 's attack was negated`));
-                renderUI(); return true;
-            }
-            await performMirrorPersonAttack(unit, bestCell[0], bestCell[1]);
+            // 镜像攻击的干扰由 performMirrorPersonAttack 内部消耗（含攻击次数），此处不重复消费
+            const mirrorOk = await performMirrorPersonAttack(unit, bestCell[0], bestCell[1]);
             recheckAllWeaponSmithBuffs();
-            return true;
+            return mirrorOk !== false;
         }
-        // 旋斧人：自身九宫格AOE
+        // 旋斧人：自身九宫格AOE；附近没有敌人时继续走本体攻击
         if (unit.cardName === "旋斧人") {
             if (unit.attacksLeftThisTurn <= 0) return false;
             const ccellsEnemy = gameState.units.find(u => u.side !== unit.side && u.life > 0 && !u.isMirror && Math.abs(u.row - unit.row) <= 1 && Math.abs(u.col - unit.col) <= 1);
-            if (!ccellsEnemy) return false;
-            if (aiGameId !== myGameId) return false;
-            if (gameState.nerdJamPending[unit.side]) {
-                gameState.nerdJamPending[unit.side] = false;
-                addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的攻击被无效化`, `🤖 👓 Action Jam! ${unit.cardName} 's attack was negated`));
-                renderUI(); return true;
+            if (ccellsEnemy) {
+                if (aiGameId !== myGameId) return false;
+                if (consumeNerdJamPending(unit, "攻击")) return true;
+                const ccOk = await performAttack(unit, ccellsEnemy);
+                recheckAllWeaponSmithBuffs();
+                return ccOk !== false;
             }
-            await performAttack(unit, ccellsEnemy);
-            recheckAllWeaponSmithBuffs();
-            return true;
         }
         // 双剑在冷却中时无法攻击（只能蓄力横扫，冷却1大回合）
         if (unit.cardName === "双剑" && unit.skillCooldown > 0) return false;
@@ -1492,16 +165,12 @@
         const nearbyKillable = gameState.units.some(u =>
             u.side === enemySide && u.life > 0 && !u.isMirror && u.col === unit.col &&
             (u.row - unit.row) * (unit.side === SIDE_PLAYER0 ? -1 : 1) >= 0 &&
-            (u.row - unit.row) * (unit.side === SIDE_PLAYER0 ? -1 : 1) <= unit.range &&
+            (u.row - unit.row) * (unit.side === SIDE_PLAYER0 ? -1 : 1) <= aiUnitRange(unit) &&
             (aiEstimateDamage(unit, u) >= u.life || (u.bountyLevel || 0) >= 2)
         );
-        if (canAttackBase(unit) && unit.cardName !== "大力士" && unit.cardName !== "骑士" && unit.cardName !== "掠影" && !nearbyKillable) {
+        if (!preferredTarget && !aiMasterPlannerEnabled() && canAttackBase(unit) && hasAttackAbility(unit) && unit.cardName !== "掠影" && !nearbyKillable) {
             if (aiGameId !== myGameId) return false;
-            if (gameState.nerdJamPending[unit.side]) {
-                gameState.nerdJamPending[unit.side] = false;
-                addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的攻击被无效化`, `🤖 👓 Action Jam! ${unit.cardName} 's attack was negated`));
-                renderUI(); return true;
-            }
+            // 本体攻击的干扰由 attackBase 内部消耗（含攻击次数），此处不重复消费
             await attackBase(unit);
             return true;
         }
@@ -1517,12 +186,8 @@
             const cfg0 = aiCfg();
             if (aiDifficulty === 'easy' && Math.random() < cfg0.skipActionRate) return false;
             if (aiGameId !== myGameId) return false;
-            if (gameState.nerdJamPending[unit.side]) {
-                gameState.nerdJamPending[unit.side] = false;
-                addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的攻击被无效化`, `🤖 👓 Action Jam! ${unit.cardName} 's attack was negated`));
-                renderUI(); return true;
-            }
-            await performAttack(unit, enemyInAOE);
+            // 双剑蓄势的干扰由 startDualswordCharge 内部消耗（含攻击次数），此处不重复消费
+            await startDualswordCharge(unit);
             recheckAllWeaponSmithBuffs();
             return true;
         }
@@ -1541,7 +206,7 @@
                 const dist = (e.row - unit.row) * forward;
                 if (dist < 0) continue;
                 if (dist === 0) { enemies.push(e); continue; }
-                if (dist <= unit.range) {
+                if (dist <= aiUnitRange(unit)) {
                     if (unit.cardName !== "掠影" && unit.cardName !== "剑客") {
                         let blocked = false;
                         for (let r = unit.row + forward; r !== e.row; r += forward)
@@ -1554,18 +219,66 @@
         }
         // 同格敌人
         getUnitsAt(unit.row, unit.col).filter(u => u.side !== side && u.life > 0).forEach(e => { if (!enemies.includes(e)) enemies.push(e); });
+        // v16.44：双鱼座可与敌方重合且无法被命中，不作为普攻目标（避免 AI 对无敌目标浪费攻击）
+        enemies = enemies.filter(e => !isPisces(e));
         if (enemies.length === 0) return false;
 
-        // 嘲讽强制目标
-        const taunted = enforceAttackTarget(unit, enemies[0]);
+        // v18.93：同格优先（就近原则）——单体攻击单位同格有可命中敌方时，只能选同格目标（与引擎/UI 同口径；
+        // AOE/格点类按各自范围结算，mustAttackSameCellFirst 内已豁免）
+        const sameCellForced = (typeof mustAttackSameCellFirst === 'function' && mustAttackSameCellFirst(unit));
+        if (sameCellForced) {
+            enemies = enemies.filter(e => e.row === unit.row && e.col === unit.col);
+            if (enemies.length === 0) return false;
+        }
+        // v18.93/v18.95：攻击形状不含自身格的单位（双刀三刀/水瓶座/双剑/大力士/火神强化），
+        // AI 不把同格敌人当候选——点了也打不到，避免空耗行动（与引擎范围同口径）。
+        // 必须放在嘲讽之前：否则 enforceAttackTarget 会先把同格敌人设成唯一目标，再被本过滤清空。
+        if (["双刀", "三刀", "水瓶座", "双剑", "大力士"].indexOf(unit.cardName) >= 0
+            || (unit.cardName === "火神" && (unit.fireGodBuffTurns || 0) > 0)) {
+            enemies = enemies.filter(e => !(e.row === unit.row && e.col === unit.col));
+            if (enemies.length === 0) return false;
+        }
+        // 嘲讽强制目标（v18.93：同格优先时不改目标——就近优先于嘲讽）
+        const taunted = sameCellForced ? null : enforceAttackTarget(unit, enemies[0]);
         if (taunted && taunted.side !== side) enemies = [taunted];
+        // v17.91 Batch 2：master/expert 防 overkill——本回合已有足够伤害击杀的目标不再重复集火
+        if (!taunted && aiMasterPlusEnabled() && (typeof window === 'undefined' || window.__aiMasterOverkill !== false)) {
+            const fresh = enemies.filter(e => !aiMasterAssignedKills.has(e.id));
+            if (fresh.length > 0) enemies = fresh;
+        }
+        // v17.94 Batch 5：race 模式下，不能攻城的单位只有在能击杀时才停下攻击，否则让位给前进
+        if (aiMasterStrategyEnabled() && aiMasterPlanMode === 'race' && !canAttackBase(unit)) {
+            const canKillNow = enemies.some(e => aiEstimateDamage(unit, e) >= e.life);
+            if (!canKillNow) return false;
+        }
 
         // ── 使用升级版目标选择 ──
-        let target = aiSelectAttackTarget(unit, enemies);
+        // v17.89：大师行动表已评估过具体目标时优先执行同一目标（目标仍存活且在可攻击集合内）
+        let target = null;
+        // v17.93 Batch 4：执行回合级攻击分配
+        if (aiMasterPlannerEnabled() && aiMasterPlanTargets.has(unit.id)) {
+            const plan = aiMasterPlanTargets.get(unit.id);
+            if (plan.base && canAttackBase(unit) && (unit.weakenedTurns || 0) <= 0
+                && !["斧兵", "弩手", "重斧兵"].includes(unit.cardName)) {
+                aiMasterPlanTargets.delete(unit.id);
+                await attackBase(unit);
+                return true;
+            }
+            if (plan.targetId) target = enemies.find(e => e.id === plan.targetId) || null;
+        }
+        // v17.92 Batch 3：master/expert 1-ply 攻击评估（击杀/反击/攻城统一比较）
+        if (!target && !preferredTarget && aiMasterPlus3Enabled()) {
+            const choice = aiMasterPlus3SelectAttack(unit, side, enemies);
+            if (choice && choice.base) { await attackBase(unit); return true; }
+            if (choice && choice.target) target = choice.target;
+        }
+        if (!target) target = preferredTarget ? enemies.find(e => e.id === preferredTarget.id) : null;
+        if (!target) target = aiSelectAttackTarget(unit, enemies);
         if (!target) return false;
 
         // ── 大师预判：交换评估（攻击后自己被反击的伤害 > 造成的伤害且无法击杀 → 换更安全目标） ──
-        if (aiIsMaster()) {
+        // 行动表指定目标时不在这里改目标，避免「评分打 A、执行打 B」
+        if (!preferredTarget && (aiIsMaster() || (typeof window !== 'undefined' && window.__aiMasterTrade === true))) {
             const trade = aiMasterTradeEvaluation(unit, target);
             if (!trade.kill && trade.incoming > 0 && trade.dealt < trade.incoming && unit.life - trade.incoming <= 0) {
                 // 这次攻击会让自己被反杀且不划算：找净收益更好的目标
@@ -1585,23 +298,62 @@
         if (aiDifficulty === 'easy' && Math.random() < cfg.skipActionRate) return false;
 
         if (aiGameId !== myGameId) return false;
-        if (gameState.nerdJamPending[unit.side]) {
-            gameState.nerdJamPending[unit.side] = false;
-            addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的攻击被无效化`, `🤖 👓 Action Jam! ${unit.cardName} 's attack was negated`));
-            renderUI(); return true;
-        }
-        await performAttack(unit, target);
+        // 四眼仔干扰：普通普攻没有内部干扰消费，AI 侧统一走 consumeNerdJamPending（会扣攻击次数，避免循环重试）
+        if (consumeNerdJamPending(unit, "攻击")) return true;
+        // v17.91/92：记录本回合已分配的击杀目标，供后续单位防 overkill
+        if (aiEstimateDamage(unit, target) >= target.life) aiMasterPlusNoteKill(target);
+        // v17.75：按 performAttack 的真实结果返回（目标已死/被谄媚/被拦截时不当作已行动，避免反复重试）
+        const atkOk = await performAttack(unit, target);
+        aiMasterPlanTargets.delete(unit.id);
         recheckAllWeaponSmithBuffs();
-        return true;
+        return atkOk !== false;
     }
 
     // ========== AI 尝试移动（升级版）==========
     // 增加防守意识：保护关键单位、躲AOE
+    // 治疗型单位（牧师：回合开始 3×3 治疗；中医：技能治疗）本身 0 伤害、不能攻击。
+    // 旧逻辑对所有单位一律「向前一格」，它们会一路走到敌方城下 —— 治疗范围里早就没有友方，整局空转。
+    // 这里给一个最小约束：只有在「前进后仍罩着友方」或「能更靠近友方」时才前进，否则原地待命。
+    function aiHealerShouldAdvance(unit, side) {
+        if (!unit) return true;
+        // 爱妃：光环只覆盖前方两格；只有最前友方已超出 2 格时才向前跟，避免自己冲到前排
+        if (unit.cardName === "爱妃") {
+            const allies = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id && !u.isMirror);
+            if (allies.length === 0) return false;
+            const forward = getForwardDelta(side);
+            const maxAhead = Math.max(...allies.map(a => (a.row - unit.row) * forward));
+            return maxAhead >= 3;
+        }
+        if (!["牧师", "中医"].includes(unit.cardName)) return true;   // 非治疗单位不受限
+        const forward = getForwardDelta(side);
+        const tr = unit.row + forward;
+        if (tr < 0 || tr > 4) return false;
+        const sideLimit = side === 0 ? tr < 1 : tr > 3;
+        if (sideLimit) return false;
+        const allies = gameState.units.filter(u => u.side === side && u.life > 0 && u.id !== unit.id && !u.isMirror);
+        if (allies.length === 0) return false;   // 没有友方要罩：不单独前压
+        const coverAt = row => allies.filter(a => Math.abs(a.row - row) <= 1 && Math.abs(a.col - unit.col) <= 1).length;
+        if (coverAt(tr) > 0) return true;        // 前进后仍能罩到友方：跟着队伍走
+        const distAt = row => Math.min(...allies.map(a => Math.abs(a.row - row) + Math.abs(a.col - unit.col)));
+        return distAt(tr) < distAt(unit.row);    // 至少更靠近友方
+    }
+
     async function aiTryMove(unit, myGameId) {
         const side = unit.side;
         const forward = getForwardDelta(side);
         const cfg = aiCfg();
-        if (unit.cardName === "军营" || unit.cardName === "稻草人") return false;
+        // 牧师/中医：别一个人冲城（前进既不罩友方、也不更靠近友方时原地待命）
+        if (!aiHealerShouldAdvance(unit, side)) return false;
+        // 爱妃：确认需要跟进时只走正前方，不参与挡位/自由横移
+        if (unit.cardName === "爱妃") {
+            const tr = unit.row + forward;
+            if (tr < 0 || tr > 4) return false;
+            if (side === SIDE_PLAYER0 ? tr < 1 : tr > 3) return false;
+            if (!canAddUnit(tr, unit.col, side) || hasBlockingEnemyAt(tr, unit.col, side, unit)) return false;
+            if (aiGameId !== myGameId) return false;
+            return await tryMoveUnit(unit, tr, unit.col);
+        }
+        if (unit.cardName === "军营" || unit.cardName === "稻草人" || unit.cardName === "天龙座") return false;  // 天龙座不能自主移动，AI 不尝试移动
         if (unit.shaLinBindTurn > 0) return false;
 
         // ── 防守意识：如果关键单位受威胁，其他单位尝试挡位 ──
@@ -1619,9 +371,8 @@
                 if (blockRow >= 0 && blockRow <= 4 && blockCol >= 0 && blockCol <= 2) {
                     const sideLimit = side === 0 ? blockRow < 1 : blockRow > 3;
                     if (!sideLimit) {
-                        const hasEnemy = gameState.units.some(u => u.row === blockRow && u.col === blockCol && u.side !== side && u.life > 0 && u.cardName !== "掠影");
+                        const hasEnemy = hasBlockingEnemyAt(blockRow, blockCol, side, unit);
                         if (!hasEnemy && canAddUnit(blockRow, blockCol, side)) {
-                            if (aiGameId !== myGameId) return false;
                             if (aiGameId !== myGameId) return false;
                             if (await tryMoveUnit(unit, blockRow, blockCol)) return true;
                         }
@@ -1630,12 +381,16 @@
             }
         }
 
+        // v18.82：保护位/后排留守——守卫/盾兵不再无脑前压；远程能在当前位出手就留在原地
+        if (aiGuardShouldHold(unit, side)) return false;
+        if (aiBacklineShouldHold(unit, side)) return false;
+
         // 向前移动（原有逻辑）
         const tr = unit.row + forward;
         if (tr >= 0 && tr <= 4) {
             const sideLimit = side === 0 ? tr < 1 : tr > 3;
             if (!sideLimit) {
-                const hasEnemy = gameState.units.some(u => u.row === tr && u.col === unit.col && u.side !== side && u.life > 0 && u.cardName !== "掠影");
+                const hasEnemy = hasBlockingEnemyAt(tr, unit.col, side, unit);
                 // 机车党：前方有敌方也主动走进（触发碰撞伤害）
                 const canEnter = unit.cardName === "机车党" ? canAddUnit(tr, unit.col, side) : (!hasEnemy && canAddUnit(tr, unit.col, side));
                 if (canEnter) {
@@ -1643,7 +398,7 @@
                     if (cfg.defense && (unit.bountyLevel || 0) >= 2) {
                         const lethalAfterMove = gameState.units.some(u =>
                             u.side !== side && u.life > 0 && u.attacksLeftThisTurn > 0 &&
-                            Math.abs(u.row - tr) + Math.abs(u.col - unit.col) <= u.range + 1 &&
+                            Math.abs(u.row - tr) + Math.abs(u.col - unit.col) <= aiUnitRange(u) + 1 &&
                             aiEstimateDamage(u, unit) >= unit.life
                         );
                         if (lethalAfterMove) return false;
@@ -1672,9 +427,9 @@
                 }
             }
         }
-        // 参谋在场或机车党或风女风之步：尝试其他方向
+        // 参谋在场或机车党或镜中人/斯巴达/双鱼座/凤凰座/飞马座/燕隼或风女风之步：尝试其他方向
         const windGirlCanFreeMove = unit.cardName === "风女" && unit.windGirlFreeMoveAvailable && !unit.windGirlFreeMoveUsed;
-        if (gameState.units.some(u => u.side === side && u.cardName === "参谋" && u.life > 0) || unit.cardName === "机车党" || windGirlCanFreeMove) {
+        if (gameState.units.some(u => u.side === side && u.cardName === "参谋" && u.life > 0) || ["机车党", "镜中人", "斯巴达", "双鱼座", "凤凰座", "飞马座", "燕隼"].includes(unit.cardName) || windGirlCanFreeMove) {
             // 机车党：优先尝试「有敌方可碰撞」的格子（碰撞造成1物伤），其次前进方向
             const dirs = unit.cardName === "机车党"
                 ? [[-1,0],[1,0],[0,-1],[0,1]].sort((a, b) => {
@@ -1690,7 +445,7 @@
                 if (r < 0 || r > 4 || c < 0 || c > 2 || (r === unit.row && c === unit.col)) continue;
                 const sideLimit = side === 0 ? r < 1 : r > 3;
                 if (sideLimit) continue;
-                const hasEnemy = gameState.units.some(u => u.row === r && u.col === c && u.side !== side && u.life > 0 && u.cardName !== "掠影");
+                const hasEnemy = hasBlockingEnemyAt(r, c, side, unit);
                 if (hasEnemy) {
                     // 机车党：可主动走进敌方格触发碰撞伤害
                     if (unit.cardName !== "机车党") continue;
@@ -1713,11 +468,44 @@
     // 敌方目标用威胁评估，友方目标选收益最大的
     function aiSelectSkillTarget(caster, targets) {
         if (!targets || targets.length === 0) return null;
+        const skillNameOf = gameState.declarativeSkillName;
+
+        // v16.83：爱神·共生死——AI 只把「两个敌人」绑在一起（杀一个连带另一个），绝不把自己的单位绑进敌方。
+        // 第一步选当前生命最低的敌人（最可能先被打死 → 连带带走第二个），第二步选威胁最高的敌人（收益最大）。
+        if (skillNameOf === 'cupidCharm') {
+            const enemies = targets.filter(t => t.side !== caster.side && t.life > 0);
+            if (enemies.length === 0) return null;
+            const firstSel = gameState.declarativeStep === 2 ? gameState.declarativeFirstTarget : null;
+            if (!firstSel) {
+                enemies.sort((a, b) => a.life - b.life);
+                return enemies[0];
+            }
+            const rest = enemies.filter(t => t.id !== firstSel.id);
+            if (rest.length === 0) return null;
+            rest.sort((a, b) => aiEvaluateThreat(b, caster.side) - aiEvaluateThreat(a, caster.side));
+            return rest[0];
+        }
 
         // 敌方目标：选威胁最高的（升级版）
         if (targets[0] && targets[0].side !== caster.side) {
-            targets.sort((a, b) => aiEvaluateThreat(b, caster.side) - aiEvaluateThreat(a, caster.side));
-            return targets[0];
+            // v16.44：同格可能有双鱼座+普通敌人；有可命中目标时优先非双鱼座，避免 AI 把伤害/控制交给无法命中的单位
+            const hittable = targets.filter(t => !isPisces(t));
+            const base = hittable.length > 0 ? hittable : targets;
+            // v18.76：纯控制技能不浪费在「纯被动单位」上——费机的加费/国王征税/武器商/爱妃光环等是回合开始被动，
+            // 眩晕/弱化/致盲/谄媚封锁不了它们；旧逻辑按威胁分（费机 +25）会每回合去晕费机。
+            if (typeof aiIsPureControlSkill === 'function' && aiIsPureControlSkill(gameState.declarativeSkillName)) {
+                const _ctrlDef = (typeof SKILL_DEFS !== 'undefined' && SKILL_DEFS) ? SKILL_DEFS[gameState.declarativeSkillName] : null;
+                // v18.92：标记 bypassControlTargetFilter 的技能（催眠师·催眠）不受被动剔除限制——
+                // 它是 0 攻纯控制单位，每回合必晕威胁最高的敌人（含被动单位），落到下方按威胁分选目标。
+                if (!(_ctrlDef && _ctrlDef.bypassControlTargetFilter)) {
+                    const useful = base.filter(t => (typeof aiControlTargetScore === 'function') ? aiControlTargetScore(t, caster.side) > 0 : true);
+                    if (useful.length === 0) return null;   // 敌方全是纯被动单位：这记控制没有收益，跳过（AI 改走普攻/移动）
+                    useful.sort((a, b) => aiControlTargetScore(b, caster.side) - aiControlTargetScore(a, caster.side));
+                    return useful[0];
+                }
+            }
+            base.sort((a, b) => aiEvaluateThreat(b, caster.side) - aiEvaluateThreat(a, caster.side));
+            return base[0];
         }
 
         // 友方目标
@@ -1755,6 +543,22 @@
             targets.sort((a, b) => a.life - b.life);
             return targets[0];
         }
+        // 时之纱·光阴逆流：选主动技能冷却总量最高的友方（收益最大；持续中的技能不可刷新）
+        if (skillName === 'timeReverse') {
+            const valid = targets.filter(t => t.life > 0 && !t.isMirror && !isActiveSkillDuration(t) && getActiveCooldownTotal(t) > 0);
+            if (valid.length === 0) return null;
+            valid.sort((a, b) => getActiveCooldownTotal(b) - getActiveCooldownTotal(a));
+            return valid[0];
+        }
+        // 处女座圣盾祝福：选高威胁（受敌方威胁大）且未祝福的友方——优先前排残血/高价值单位
+        if (skillName === 'virgoBless') {
+            const unBlessed = targets.filter(t => !t.virgoBlessed && !t.isMirror);
+            if (unBlessed.length === 0) return null;
+            const threatened = unBlessed.filter(t => aiShouldProtect(t, caster.side));
+            const pool = threatened.length > 0 ? threatened : unBlessed;
+            pool.sort((a, b) => (b.dmgValue - a.dmgValue) * 3 + (b.life - a.life));
+            return pool[0];
+        }
         // 默认：选伤害最高的友方（buff 最大收益）
         targets.sort((a, b) => b.dmgValue - a.dmgValue);
         return targets[0];
@@ -1773,14 +577,96 @@
             let best = null, bestScore = -Infinity;
             for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) {
                 if (r === enemyCastleRow) continue;  // 禁止瞬移到敌方城池行
-                const hasEnemy = gameState.units.some(u => u.row === r && u.col === c && u.side !== caster.side && !u.isMirror);
+                const hasEnemy = hasBlockingEnemyAt(r, c, caster.side, caster);
                 if (hasEnemy) continue;
-                if (!canAddUnit(r, c, caster.side) && caster.cardName !== "护援兵") continue;
+                if (!canAddUnit(r, c, caster.side, caster)) continue;  // v16.85：容量含皇后 +1；排除自身（原地瞬移/加盾也合法）
                 const minDist = Math.min(...enemies.map(e => Math.abs(e.row - r) + Math.abs(e.col - c)));
                 // 同格友方数：瞬移后每个友方+2盾，收益高
                 const alliesHere = getUnitsAt(r, c).filter(u => u.side === caster.side && u.id !== caster.id).length;
                 const score = alliesHere * 8 - minDist * 2;
                 if (score > bestScore) { bestScore = score; best = {row: r, col: c}; }
+            }
+            return best;
+        }
+        if (skillName === 'bladeDemonStrike') {
+            // 刀魔瞬斩：枚举曼哈顿距离≤2、非敌方城池行、友方容量可容纳的落点，优先「格内敌人多 + 可击杀」
+            const enemyCastleRow = caster.side === SIDE_PLAYER0 ? 0 : 4;
+            let best = null, bestScore = -Infinity;
+            for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) {
+                if (r === enemyCastleRow) continue;
+                const dist = Math.abs(r - caster.row) + Math.abs(c - caster.col);
+                if (dist > 2) continue;
+                if (!canAddUnit(r, c, caster.side, caster)) continue;
+                const enemiesHere = gameState.units.filter(u => u.side !== caster.side && u.life > 0 && u.row === r && u.col === c && !u.isMirror && !u.pendingRevive);
+                if (enemiesHere.length === 0) continue;
+                let score = enemiesHere.length * 15;
+                for (const e of enemiesHere) {
+                    if (e.life <= 1) score += 25;
+                    score += aiEvaluateThreat(e, caster.side) * 0.1;
+                }
+                if (score > bestScore) { bestScore = score; best = { row: r, col: c }; }
+            }
+            return best;
+        }
+        if (skillName === 'guerrillaRush') {
+            // 游击兵突袭：枚举曼哈顿距离=3 且非敌方城池行的格，优先「终点格敌人多 + 可击杀」的落点
+            const enemyCastleRow = caster.side === SIDE_PLAYER0 ? 0 : 4;
+            let best = null, bestScore = -Infinity;
+            for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) {
+                if (r === enemyCastleRow) continue;
+                const dist = Math.abs(r - caster.row) + Math.abs(c - caster.col);
+                if (dist !== 1 && dist !== 3) continue;
+                const enemiesHere = gameState.units.filter(u => u.side !== caster.side && u.life > 0 && u.row === r && u.col === c);
+                if (enemiesHere.length === 0) continue;  // 终点无敌人则不放（突袭以收割为主）
+                let score = enemiesHere.length * 12;
+                for (const e of enemiesHere) { if (e.life <= 1) score += 15; score += aiEvaluateThreat(e, caster.side) * 0.1; }
+                if (score > bestScore) { bestScore = score; best = { row: r, col: c }; }
+            }
+            return best;
+        }
+        if (skillName === 'minePlant') {
+            // 雷兵埋雷：3×3 内可埋格，优先「敌方前锋前方（敌方下一步可能走入）」的格
+            const myCastleRow = caster.side === SIDE_PLAYER0 ? 4 : 0;
+            let best = null, bestScore = -Infinity;
+            const eFwd = getForwardDelta(1 - caster.side);
+            for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) {
+                if (r === myCastleRow) continue;
+                if (Math.abs(r - caster.row) > 1 || Math.abs(c - caster.col) > 1) continue;
+                if ((gameState.mineCells || []).some(m => m.row === r && m.col === c)) continue;
+                if (gameState.units.some(u => u.cardName === "雷兵" && u.minePending && u.minePending.row === r && u.minePending.col === c)) continue;
+                let s = 5;
+                for (const e of gameState.units) {
+                    if (e.side !== caster.side && e.life > 0) {
+                        if (e.row + eFwd === r && e.col === c) s += 12;
+                        if (Math.abs(e.row - r) + Math.abs(e.col - c) <= 2) s += 2;
+                    }
+                }
+                if (s > bestScore) { bestScore = s; best = { row: r, col: c }; }
+            }
+            return best;
+        }
+        // 双子座双子幻影：选左侧或右侧相邻格（一般放置条件，不要求空格；靠近敌人更好）
+        if (skillName === 'geminiPhantom') {
+            const gECRow = caster.side === SIDE_PLAYER0 ? 0 : 4;
+            const gOk = (c) => {
+                if (c < 0 || c > 2) return false;
+                if (caster.row === gECRow) return false;
+                if (gameState.units.some(u => u.row === caster.row && u.col === c && u.side !== caster.side)) return false;
+                if (!canAddUnit(caster.row, c, caster.side)) return false;
+                return true;
+            };
+            const candidates = [];
+            if (gOk(caster.col - 1)) candidates.push({ row: caster.row, col: caster.col - 1 });
+            if (gOk(caster.col + 1)) candidates.push({ row: caster.row, col: caster.col + 1 });
+            if (candidates.length === 0) return null;
+            // 选离敌方最近的一侧（幻影贴近敌人更有威胁）
+            const enemies = gameState.units.filter(u => u.side !== caster.side && u.life > 0);
+            if (enemies.length === 0) return candidates[0];
+            let best = null, bestScore = -Infinity;
+            for (const cand of candidates) {
+                const minDist = Math.min(...enemies.map(e => Math.abs(e.row - cand.row) + Math.abs(e.col - cand.col)));
+                const score = -minDist;
+                if (score > bestScore) { bestScore = score; best = cand; }
             }
             return best;
         }
@@ -1820,20 +706,29 @@
         const cardDef = CARD_LIBRARY.find(c => c.name === unit.cardName);
         if (!cardDef || !cardDef.skill) return false;
         if (unit.skillUsedThisTurn || unit.silenced > 0 || unit.skillCooldown > 0) return false;
+        if (unit.isTwinPhantom) return false;  // 双子幻影无技能（不随卡池定义继承主动技能）
         // 致盲：突刺不受致盲影响，其他技能仍被致盲阻止
         const sk0 = cardDef.skill;
         const def0 = SKILL_DEFS[sk0];
         if (unit.eagleEyeTurns > 0 && !(def0 && def0.ignoresBlind)) return false;
         if (unit._aiSkillTried) return false;
 
-        const sk = cardDef.skill;
+        let sk = cardDef.skill;
+        // 有 skill2 的单位（天鹅座雅歌/哀歌）优先用技能2（收益更高）；skill2 本回合已用则回退技能1（切换形态）
+        if (cardDef.skill2 && !unit.swanFormSkillUsedThisTurn) sk = cardDef.skill2;
         const cfg = aiCfg();
 
-        // ── 难度差异化跳过列表 ──
-        // 简单/普通跳过过于复杂的技能，困难难度允许使用
-        const skipSkills = ['slaveTransform', 'jinWeiDisable', 'cupidCharm', 'singerSwap', 'superMaleSkill', 'scapegoatTransfer', 'counterBrace', 'shadowFan', 'shadowKick', 'mirrorSpawn', 'hephaestusBlock', 'assimilate', 'riluoRelease', 'riluoDash', 'magicArrowSkill', 'blazeArcherCharge', 'qinmoCharge', 'windGirlSkill'];
+        // ── 难/易度差异化跳过列表 ──
+        // 简单/普通跳过过于复杂的技能；困难/大师/专家允许使用。
+        // v18.88：旧条件用 aiIsMaster() 作代理，但 aiIsMaster() 默认要求 __aiMasterLegacy=true，
+        // 导致 expert（Extra 层）反而和简单/普通一样跳过这些技能，AI 明显偏弱。
+        const skipSkills = ['slaveTransform', 'jinWeiDisable', 'cupidCharm', 'singerSwap', 'superMaleSkill', 'counterBrace', 'shadowFan', 'shadowKick', 'mirrorSpawn', 'hephaestusBlock', 'assimilate', 'riluoRelease', 'riluoDash', 'blazeArcherCharge', 'qinmoCharge', 'windGirlSkill', 'lustKiss', 'lustFlatter', 'pegasusCarry'];  // 色欲者邪吻/谄媚、飞马座驮起：AI 暂不主动使用
+        const advancedSkillAi = aiDifficulty === 'hard' || aiDifficulty === 'master' || aiDifficulty === 'expert';
         if (sk === 'zhongyiHeal' && aiDifficulty === 'easy') return false;  // 简单不会用治疗
-        if (skipSkills.includes(sk) && aiDifficulty !== 'hard' && aiDifficulty !== 'master') return false;
+        if (skipSkills.includes(sk) && !advancedSkillAi) return false;
+        // v16.83：AI 也无法可靠评估「歌女·换位」的收益（两步都是友方，盲换可能把后排换到前排）；
+        // 与其只选第一步就放弃（白占本回合技能），不如完全不做，留给人类玩家。
+        if (sk === 'singerSwap') return false;
 
         // 基本目标检查
         const enemyAlive = gameState.units.filter(u => u.side !== side && u.life > 0);
@@ -1850,9 +745,11 @@
                 if (tf.sameColumn && u.col !== unit.col) return false;
                 if (tf.attackedOnly && !(gameState.attackedEnemyIds || []).includes(u.id)) return false;
                 if (tf.frontAdjacent) { const f = getForwardDelta(side); if (u.row !== unit.row + f || u.col !== unit.col) return false; }
+                if (tf.frontOrSelf) { const f = getForwardDelta(side); const onSelf = u.row === unit.row && u.col === unit.col; const inFront = u.row === unit.row + f && u.col === unit.col; if (!onSelf && !inFront) return false; }
                 if (tf.pullable && !canSirenPullTarget(unit, u)) return false;
                 if (tf.minDmgValue && u.dmgValue < tf.minDmgValue) return false;
                 if (tf.notMarked && u.magicArrowMarkerId != null) return false;
+                if (tf.hasCooldown && (u.life <= 0 || u.isMirror || isActiveSkillDuration(u) || getActiveCooldownTotal(u) <= 0)) return false;
                 return true;
             });
             if (!hasValid) return false;
@@ -1879,11 +776,11 @@
             if (!hasGoodTarget) return false;
         }
 
-        // ── 骑士秒杀：优先打高威胁目标 ──
+        // ── 骑士秒杀：优先打高威胁目标（双鱼座无法被秒杀命中，不进入候选）──
         if (sk === 'knightExecute') {
             const frontEnemy = enemyAlive.find(e => {
                 const forward = getForwardDelta(side);
-                return e.row === unit.row + forward && e.col === unit.col;
+                return e.row === unit.row + forward && e.col === unit.col && !isPisces(e);
             });
             if (!frontEnemy) return false;
             // 无敌/绝对免疫目标免疫秒杀，不浪费技能
@@ -1893,6 +790,22 @@
             if (frontEnemy.life <= 2 && frontEnemy.dmgValue <= 1 && !frontHasBounty) return false;  // 普通攻击就能解决
         }
 
+        // ── 强欲者·贪婪（技能1）：已有1层反噬再用会达到2层直接下场，AI 仅在自身受威胁确需绝对免疫时才透支 ──
+        if (sk === 'greedySelf') {
+            if (unit.greedySelfUsed) return false;
+            if ((unit.stallStacks || 0) >= 1) {
+                // 已1层：再叠必下场。除非本回合会被敌方击杀而急需绝对免疫护命
+                const incomingFatal = gameState.units.some(u => u.side !== side && u.life > 0 && u.attacksLeftThisTurn > 0 && Math.abs(u.row - unit.row) + Math.abs(u.col - unit.col) <= aiUnitRange(u) + 1 && aiEstimateDamage(u, unit) >= unit.life);
+                if (!incomingFatal) return false;
+            }
+        }
+
+        // ── 爱神·共生死：只绑两个「未被绑定」的敌人；不足 2 个直接不尝试（避免空占本回合技能） ──
+        if (sk === 'cupidCharm') {
+            const unboundEnemies = gameState.units.filter(u => u.side !== side && u.life > 0 && !u.cupidPair);
+            if (unboundEnemies.length < 2) return false;
+        }
+
         // ── 标枪手突刺：有强化普攻且前方有敌人或敌方本体时使用 ──
         if (sk === 'spearmanThrust') {
             if ((unit.spearmanCharges || 0) <= 0) return false;
@@ -1900,7 +813,9 @@
             const forward = getForwardDelta(side);
             const frontRow = unit.row + forward;
             if (frontRow < 0 || frontRow > 4) return false;
-            const hasEnemy = gameState.units.some(u => u.row === frontRow && u.col === unit.col && u.side !== side && u.life > 0);
+            // v16.64：突刺 AOE 范围 = 突刺后的所在格 + 前一格
+            const hasEnemy = gameState.units.some(u => u.side !== side && u.life > 0 && !isPisces(u) &&
+                ((u.row === unit.row && u.col === unit.col) || (u.row === frontRow && u.col === unit.col)));
             const enemyCastleRow = side === SIDE_PLAYER0 ? 0 : 4;
             const isFrontCastle = (frontRow === enemyCastleRow);
             if (!hasEnemy && !isFrontCastle) return false;
@@ -1937,18 +852,15 @@
         }
 
         if (aiGameId !== myGameId) return false;
-        if (gameState.nerdJamPending[unit.side]) {
-            gameState.nerdJamPending[unit.side] = false;
-            addLog(trText(`🤖 👓 行动干扰！${unit.cardName} 的技能被无效化`, `🤖 👓 Action Jam! ${unit.cardName} of skill was negated`));
-            renderUI(); return true;
-        }
+        // 四眼仔干扰：由 useSelectedUnitSkill 内部在「前置检查通过后」统一消费（会置 skillUsedThisTurn），
+        // 这里不能先清 pending —— 否则技能会照常释放，而且下一轮循环还能再试一次。
 
         // 记录技能使用前的状态
         const skillUsedBefore = unit.skillUsedThisTurn;
         const skillCdBefore = unit.skillCooldown || 0;
         const chargesBefore = def.chargeField ? (unit[def.chargeField] || 0) : 0;
 
-        await useSelectedUnitSkill(unit);
+        await useSelectedUnitSkill(unit, sk);  // 传 sk（天鹅座可能是 skill2 雅歌/哀歌）
         await aiSleep(50);
         if (aiGameId !== myGameId) { clearSkillTarget(); return false; }  // 异步安全：await 后复查
 
@@ -1956,6 +868,7 @@
         let attempts = 0;
         while (gameState.awaitingSkillTarget && attempts < 8) {
             attempts++;
+            if (aiGameId !== myGameId) { clearSkillTarget(); return false; }  // 异步安全：目标派发循环内每次迭代复查（M-1）
             const caster = gameState.units.find(u => u.id === gameState.skillCasterId);
             if (!caster) { clearSkillTarget(); break; }
             const def = SKILL_DEFS[gameState.declarativeSkillName];
@@ -1964,14 +877,14 @@
 
             // confirm 模式：直接确认
             if (mode === "confirm" || (def.confirmButton && (def.targetType === "self" || def.targetType === "none"))) {
-                confirmDeclarativeSkill();
+                await confirmDeclarativeSkill();
                 break;
             }
 
             // grid 模式：选择一个格子
             if (mode === "grid" || def.targetType === "grid") {
                 const cell = aiSelectGridCell(caster, def);
-                if (cell) { dispatchSkillTarget(caster, cell.row, cell.col, null); }
+                if (cell) { await dispatchSkillTarget(caster, cell.row, cell.col, null); }
                 else { clearSkillTarget(); break; }
                 await aiSleep(30);
                 break;
@@ -1979,19 +892,27 @@
 
             // twoStep 模式
             if (mode === "twoStep") {
-                const targetable = getSkillTargetableUnits(caster);
+                // v16.83：第二步再从候选里排除第一步已选目标（歌女换位等 step2 没有专门过滤，避免 AI 选回同一个目标来回空转）
+                const _firstSel = (gameState.declarativeStep === 2) ? gameState.declarativeFirstTarget : null;
+                let targetable = getSkillTargetableUnits(caster);
+                if (_firstSel) targetable = targetable.filter(t => t.id !== _firstSel.id);
                 if (targetable.length > 0) {
                     const target = aiSelectSkillTarget(caster, targetable);
-                    if (target) { dispatchSkillTarget(caster, target.row, target.col, target); }
-                    else { clearSkillTarget(); break; }
-                } else { clearSkillTarget(); break; }
+                    if (target) { await dispatchSkillTarget(caster, target.row, target.col, target); }
+                    // v16.83：AI 找不到合法目标时按「取消」收尾（回滚 skillUsedThisTurn），不白占本回合技能
+                    else { finishDeclarativeAbort(caster, SKILL_CANCELLED, 'ai twoStep no valid target'); break; }
+                } else { finishDeclarativeAbort(caster, SKILL_CANCELLED, 'ai twoStep no candidates'); break; }
                 await aiSleep(30);
                 if (gameState.awaitingSkillTarget && gameState.declarativeStep === 2 && def.step2?.type === "grid") {
                     const cell = aiSelectGridCell(caster, def);
-                    if (cell) { dispatchSkillTarget(caster, cell.row, cell.col, null); }
-                    else { clearSkillTarget(); break; }
+                    if (cell) { await dispatchSkillTarget(caster, cell.row, cell.col, null); }
+                    else { finishDeclarativeAbort(caster, SKILL_CANCELLED, 'ai twoStep grid no cell'); break; }
                     await aiSleep(30);
+                    break;
                 }
+                // v16.83：第二步也是「选单位」时继续下一轮把第二个目标选完。
+                // 原实现无条件 break —— 爱神共生死/歌女换位永远只选了第一步就放弃（白占本回合技能、绑不上）。
+                if (gameState.awaitingSkillTarget && gameState.declarativeStep === 2) continue;
                 break;
             }
 
@@ -1999,12 +920,25 @@
             if (mode === "multi") {
                 const targetable = getSkillTargetableUnits(caster);
                 if (targetable.length > 0) {
-                    const target = aiSelectSkillTarget(caster, targetable);
-                    if (target) { dispatchSkillTarget(caster, target.row, target.col, target); }
+                    let target = null;
+                    // 显眼包嘲讽（多选敌方技能）：敌方有可锁定的显眼包且尚未选中时，优先选显眼包，保证所选目标中至少包含一个
+                    if (def.targetType === "enemy") {
+                        const selectedIds = gameState.declarativeSelected || [];
+                        const hasTaunter = selectedIds.some(id => {
+                            const su = gameState.units.find(x => x.id === id);
+                            return su && su.cardName === "显眼包";
+                        });
+                        if (!hasTaunter) {
+                            const taunters = targetable.filter(t => t.cardName === "显眼包");
+                            if (taunters.length > 0) target = aiSelectSkillTarget(caster, taunters);
+                        }
+                    }
+                    if (!target) target = aiSelectSkillTarget(caster, targetable);
+                    if (target) { await dispatchSkillTarget(caster, target.row, target.col, target); }
                     else { break; }
                 } else {
                     if (def.confirmButton || def.toggle) {
-                        confirmDeclarativeSkill();
+                        await confirmDeclarativeSkill();
                         break;
                     }
                     break;
@@ -2018,7 +952,7 @@
             const targetable = getSkillTargetableUnits(caster);
             if (targetable.length > 0) {
                 const target = aiSelectSkillTarget(caster, targetable);
-                if (target) { dispatchSkillTarget(caster, target.row, target.col, target); }
+                if (target) { await dispatchSkillTarget(caster, target.row, target.col, target); }
                 else { clearSkillTarget(); break; }
             } else { clearSkillTarget(); break; }
             await aiSleep(30);
@@ -2030,7 +964,7 @@
         if (gameState.awaitingSkillTarget) {
             const def = SKILL_DEFS[gameState.declarativeSkillName];
             if (def && (def.confirmButton || (def.selectMode === "multi" && def.toggle))) {
-                confirmDeclarativeSkill();
+                await confirmDeclarativeSkill();
             } else {
                 clearSkillTarget();
             }
@@ -2099,14 +1033,14 @@
                             // 找武器商所在格
                             const targetPos = { row: placedSmith.row, col: placedSmith.col };
                             // 检查能否放置
-                            if (canAddUnit(targetPos.row, targetPos.col, side) || secondCard.name === "护援兵") {
+                            if (canAddUnit(targetPos.row, targetPos.col, side)) {
                                 const idx2 = gameState.players[side].hand.indexOf(secondCard);
                                 if (idx2 >= 0) {
                                     gameState.selectedCardIdx = idx2;
                                     await placeUnit(side, secondCard, targetPos.row, targetPos.col, idx2);
                                     renderUI();
                                     await aiSleep(300);
-                                    addLog(trText(`🤖 combo: ${firstCard.name}+${secondCard.name} 已连携`, `🤖 combo: ${firstCard.name} + ${secondCard.name} combo`));
+                                    addLog(trText(`🤖 连携：${firstCard.name}+${secondCard.name} 已连携`, `🤖 连携：${firstCard.name} + ${secondCard.name} combo`));
                                 }
                             }
                         }
@@ -2117,14 +1051,14 @@
                     if (smith) {
                         const card = combo.card;
                         const cost = aiGetCardCost(side, card);
-                        if (gameState.players[side].mana >= cost && (canAddUnit(smith.row, smith.col, side) || card.name === "护援兵")) {
+                        if (gameState.players[side].mana >= cost && canAddUnit(smith.row, smith.col, side)) {
                             const idx = gameState.players[side].hand.indexOf(card);
                             if (idx >= 0) {
                                 gameState.selectedCardIdx = idx;
                                 await placeUnit(side, card, smith.row, smith.col, idx);
                                 renderUI();
                                 await aiSleep(300);
-                                addLog(trText(`🤖 combo: ${card.name} 配合武器商`, `🤖 combo: ${card.name} synergy Arms Dealer`));
+                                addLog(trText(`🤖 连携：${card.name} 配合武器商`, `🤖 连携：${card.name} synergy Arms Dealer`));
                             }
                         }
                     }
@@ -2141,7 +1075,7 @@
                                 await placeUnit(side, card, pos.row, pos.col, idx);
                                 renderUI();
                                 await aiSleep(300);
-                                addLog(trText(`🤖 combo: 先下${card.name}为后续高费做准备`, `🤖 combo: play first ${card.name} to prepare for later high-cost in preparation`));
+                                addLog(trText(`🤖 连携：先下${card.name}为后续高费做准备`, `🤖 连携：play first ${card.name} to prepare for later high-cost in preparation`));
                             }
                         }
                     }
@@ -2172,7 +1106,7 @@
                                 await placeUnit(side, card, bestPos.row, bestPos.col, idx);
                                 renderUI();
                                 await aiSleep(300);
-                                addLog(trText(`🤖 combo: 调酒师就位，准备送酒`, `🤖 combo: Bartender in place, prepare serves wine`));
+                                addLog(trText(`🤖 连携：调酒师就位，准备送酒`, `🤖 连携：Bartender in place, prepare serves wine`));
                             }
                         }
                     }
@@ -2189,7 +1123,7 @@
                                 await placeUnit(side, card, pos.row, pos.col, idx);
                                 renderUI();
                                 await aiSleep(300);
-                                addLog(trText(`🤖 combo: 骑士上场针对重斧兵`, `🤖 combo: Knight deploys to counter Heavy Axeman`));
+                                addLog(trText(`🤖 连携：骑士上场针对重斧兵`, `🤖 连携：Knight deploys to counter Heavy Axeman`));
                             }
                         }
                     }
@@ -2213,12 +1147,18 @@
                 const card = hand[i];
                 if (card.name === "护盾" || card.name === "无中生有" || card.name === "鼠疫") continue;
                 if (card.disabled) continue;
+                // v18.97：憋费攒卡/忌惮玩家手牌——忍住不下低价值填充牌（hard+）
+                if (typeof aiShouldHoldCard === 'function' && aiShouldHoldCard(side, card)) continue;
+                // 嫉妒者：场上无其他可参考单位时无法放置，AI 跳过避免空耗
+                if (card.name === "嫉妒者" && !gameState.units.some(u => u.life > 0 && u.cardName !== "嫉妒者" && !u.isMirror)) continue;
                 const cost = aiGetCardCost(side, card);
                 // 费用规划：预留费用时不花光
                 const effectiveMana = gameState.players[side].mana - (cfg.manaPlan ? aiReservedMana : 0);
                 if (effectiveMana < cost) continue;
-                // 大师难度：使用情境化卡牌价值
-                const priority = aiIsMaster()
+                // 大师难度：使用情境化卡牌价值（诊断开关 __aiMasterHardCards 可退回普通卡牌价值）
+                const useMasterCards = (aiIsMaster() || (typeof window !== 'undefined' && window.__aiMasterCards === true))
+                    && window.__aiMasterHardCards !== true;
+                const priority = useMasterCards
                     ? aiMasterCardValue(card, side, gameState.units.filter(u => u.side === side && u.life > 0))
                     : aiCardPlacePriority(card);
                 candidates.push({ card, idx: i, cost, priority });
@@ -2242,7 +1182,7 @@
         const wuzhongIdx = gameState.players[side].hand.findIndex(c => c.name === "无中生有" && !c.disabled);
         if (wuzhongIdx >= 0) {
             const wCost = aiGetCardCost(side, gameState.players[side].hand[wuzhongIdx]);
-            if (gameState.players[side].mana >= wCost && gameState.players[side].hand.length <= gameState.players[side].handMax - 2) {
+            if (gameState.players[side].mana >= wCost && gameState.players[side].hand.length <= gameState.players[side].handMax - 1) { // 手牌 5 张时也可用（useWuzhong 内置溢出弃牌兜底）
                 if (aiDifficulty !== 'easy' || Math.random() < 0.5) {
                     try { await useWuzhong(side, wuzhongIdx); renderUI(); await aiSleep(300); } catch(e) {}
                 }
@@ -2256,7 +1196,7 @@
             if (gameState.players[side].mana >= pCost) {
                 let bestCell = null, bestCount = 0;
                 for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) {
-                    const enemies = getUnitsAt(r, c).filter(u => u.side !== side && !u.plagueInfected && u.life > 0);
+                    const enemies = getUnitsAt(r, c).filter(u => u.side !== side && !u.plagueInfected && u.life > 0 && !isPisces(u));
                     if (enemies.length > bestCount) { bestCount = enemies.length; bestCell = {row: r, col: c}; }
                 }
                 if (bestCell && bestCount >= 1) {
@@ -2273,7 +1213,391 @@
         }
     }
 
+    // v18.01：这些技能的收益发生在「本次普攻之前」——自增益/标记/强化普攻/先手控制。
+    // 不包含蓄力类（炽炎/琴魔/摩托）：蓄力会占用本回合攻击，需按局势评估，不能一律先放。
+    const AI_PRE_ATTACK_SKILLS = new Set([
+        'hypnotistStun',    // 催眠师：0 攻，先手眩晕再做别的行动
+        'fireGodEmpower',   // 火神：强化后普攻变 AOE/射程 3
+        'roseOath',         // 蔷薇：盟誓后普攻 +1 物伤/回血
+        'savageWill',       // 鞑靼：野蛮意志后攻击转护盾
+        'shaLinBind',       // 纱琳：先定身/增伤，再普攻
+        'zhanYueSkill',     // 斩月：先标记/斩杀，再普攻
+        'spearmanThrust',   // 标枪手：有强化普攻时必须先突刺
+        'starFall',         // 占星师：先布置星坠，再普攻
+        'magicArrowSkill',  // 魔矢人：先标记增伤，再普攻
+        'drummerBuff'       // 鼓手：v18.89 起有 1 攻，仍先鼓舞团队再普攻，避免只顾自己打 1 点
+    ]);
+    // v18.21：斯巴达先走位再盾击——单独处理，避免 AI_PRE_ATTACK_SKILLS 在移动前先加盾。
+    // 盾击覆盖「所在格 + 正前方一格」；移动到能覆盖更多敌人的格子后再放。
+    // v18.02：这些单位的普攻是位置型 AOE，先前进一格可能多覆盖目标；
+    // 只做「向前 1 格」预移动（斯巴达的普攻是 range2 单体选择，不是 AOE，由 aiTrySpartanBashMove 单独处理）。
+    const AI_PRE_ATTACK_MOVE_UNITS = new Set(['剑客', '鞑靼', '旋斧人']);
+
+    function aiAoeCells(unit, row, col) {
+        const cells = [];
+        const fwd = getForwardDelta(unit.side);
+        if (unit.cardName === '剑客') {
+            cells.push({ row, col });  // v18.95：剑客 AOE 包含自身所在格
+            for (let d = 1; d <= (unit.range || 2); d++) cells.push({ row: row + fwd * d, col });
+        } else if (unit.cardName === '鞑靼') {
+            cells.push({ row, col }, { row: row + fwd, col }, { row: row + fwd * 2, col });
+        } else if (unit.cardName === '旋斧人') {
+            for (let r = row - 1; r <= row + 1; r++) for (let c = col - 1; c <= col + 1; c++) cells.push({ row: r, col: c });
+        }
+        return cells.filter(p => p.row >= 0 && p.row <= 4 && p.col >= 0 && p.col <= 2);
+    }
+
+    function aiAoeScore(unit, row, col) {
+        const cells = aiAoeCells(unit, row, col);
+        if (!cells.length) return -Infinity;
+        let score = 0;
+        for (const e of gameState.units) {
+            if (!e || e.side === unit.side || e.life <= 0 || e.isMirror) continue;
+            if (!cells.some(p => p.row === e.row && p.col === e.col)) continue;
+            const dmg = aiEstimateDamage(unit, e);
+            score += Math.min(dmg, e.life) + (dmg >= e.life ? 30 : 0) + (e.bountyLevel || 0) * 12;
+        }
+        return score;
+    }
+
+    async function aiTryAoeMoveThenAttack(unit, myGameId) {
+        if (!unit || !AI_PRE_ATTACK_MOVE_UNITS.has(unit.cardName)) return false;
+        if (unit.moved || (unit.movesLeftThisTurn || 0) <= 0 || (unit.attacksLeftThisTurn || 0) <= 0) return false;
+        const forward = getForwardDelta(unit.side);
+        const tr = unit.row + forward;
+        if (tr < 0 || tr > 4) return false;
+        if (unit.side === SIDE_PLAYER0 ? tr < 1 : tr > 3) return false;  // 不能进敌方城池行
+        if (!canAddUnit(tr, unit.col, unit.side)) return false;
+        if (hasBlockingEnemyAt(tr, unit.col, unit.side, unit)) return false;
+        const before = aiAoeScore(unit, unit.row, unit.col);
+        const after = aiAoeScore(unit, tr, unit.col);
+        if (!(after > before)) return false;
+        const afterCells = aiAoeCells(unit, tr, unit.col);
+        const targets = gameState.units.filter(e => e.side !== unit.side && e.life > 0 && !e.isMirror
+            && afterCells.some(p => p.row === e.row && p.col === e.col));
+        if (!targets.length) return false;
+        targets.sort((a, b) => aiEvaluateThreat(b, unit.side) - aiEvaluateThreat(a, unit.side));
+        if (aiGameId !== myGameId) return false;
+        if (!await tryMoveUnit(unit, tr, unit.col)) return false;
+        if (aiGameId !== myGameId) return false;
+        return await aiTryAttack(unit, myGameId, { preferredTarget: targets[0] });
+    }
+
+    // v18.21：斯巴达先走位，使「所在格 + 正前方一格」覆盖更多敌人，再盾击眩晕，最后普攻。
+    // v18.39：评分从「只看盾击命中」升级为「盾击 + 本回合普攻」的合计收益：
+    //   旧评分对 1 血目标有 +18 斩杀奖励，却几乎不评估眩晕/多目标/普攻 AOE/普攻减 CD，
+    //   导致 AI 为了秒一个 1 血水瓶座，放弃「左路盾击+普攻双杀并减 CD」而移动到中路。
+    function spartanBashCells(unit, row, col) {
+        const forward = getForwardDelta(unit.side);
+        return [{ row, col }, { row: row + forward, col }];
+    }
+    // 斯巴达普攻范围：自身格 + 正前方 2 格（range 2）
+    function spartanAttackCells(unit, row, col) {
+        const forward = getForwardDelta(unit.side);
+        return [{ row, col }, { row: row + forward, col }, { row: row + forward * 2, col }]
+            .filter(p => p.row >= 0 && p.row <= 4 && p.col >= 0 && p.col <= 2);
+    }
+    function spartanCellScore(unit, row, col) {
+        const bashCells = spartanBashCells(unit, row, col);
+        const attackCells = spartanAttackCells(unit, row, col);
+        const canAttack = (unit.attacksLeftThisTurn || 0) > 0;
+        const isIn = (cells, e) => cells.some(p => p.row === e.row && p.col === e.col);
+
+        // 盾击是「自身格 + 正前方一格」AOE；普攻是 range2 的单体选择（可打自身格/前1/前2格），
+        // 不是 AOE——这里只计一个最佳普攻目标，避免高估普攻收益。
+        const bashTargets = [];
+        const attackCandidates = [];
+        for (const enemy of gameState.units) {
+            if (!enemy || enemy.side === unit.side || enemy.life <= 0 || enemy.isMirror) continue;
+            const inBash = isIn(bashCells, enemy);
+            const inAttack = canAttack && isIn(attackCells, enemy);
+            if (inBash) bashTargets.push(enemy);
+            // 已被盾击 1 伤直接打死的目标，普攻无法再选它
+            if (inAttack && !(inBash && enemy.life <= 1)) attackCandidates.push(enemy);
+        }
+        let bestAttackTarget = null;
+        let bestAttackValue = -Infinity;
+        for (const enemy of attackCandidates) {
+            const dmg = Math.max(0, aiEstimateDamage(unit, enemy));
+            const threat = aiEvaluateThreat(enemy, unit.side);
+            const value = Math.min(dmg, enemy.life) * 1.5 + (dmg >= enemy.life ? 15 : 0) + Math.min(30, threat) * 0.1;
+            if (value > bestAttackValue) { bestAttackValue = value; bestAttackTarget = enemy; }
+        }
+
+        let score = 0;
+        for (const enemy of bashTargets) {
+            const threat = aiEvaluateThreat(enemy, unit.side);
+            const isAttackTarget = bestAttackTarget && bestAttackTarget.id === enemy.id;
+            const attackDmg = isAttackTarget ? Math.max(0, aiEstimateDamage(unit, enemy)) : 0;
+            const totalDmg = 1 + attackDmg;  // 盾击 1 法伤 + 可能的普攻
+            if (totalDmg >= enemy.life) {
+                // 盾击（+普攻）合计可击杀：不再计控制
+                score += 15 + Math.min(30, threat) * 0.2;
+                if (enemy.bountyLevel) score += enemy.bountyLevel * 6;
+            } else {
+                let control = 10 + Math.min(40, threat) * 0.5;
+                if ((enemy.dmgValue || 0) >= 2 || aiUnitRange(enemy) >= 2) control += 5;
+                if ((enemy.stun || 0) > 0) control *= 0.35;  // 已眩晕：只算伤害
+                score += control;
+                score += Math.min(totalDmg, enemy.life) * 1.2;
+                if (enemy.bountyLevel) score += enemy.bountyLevel * 4;
+            }
+        }
+        // 普攻打到「不在盾击范围内」的敌人（例如正前方第 2 格）
+        if (bestAttackTarget && !bashTargets.includes(bestAttackTarget)) {
+            const enemy = bestAttackTarget;
+            const threat = aiEvaluateThreat(enemy, unit.side);
+            const dmg = Math.max(0, aiEstimateDamage(unit, enemy));
+            if (dmg >= enemy.life) {
+                score += 15 + Math.min(30, threat) * 0.2;
+                if (enemy.bountyLevel) score += enemy.bountyLevel * 6;
+            } else {
+                score += Math.min(dmg, enemy.life) * 1.2;
+                if (enemy.bountyLevel) score += enemy.bountyLevel * 4;
+            }
+        }
+        if (bashTargets.length >= 2) score += (bashTargets.length - 1) * 8;  // 多目标控制奖励
+        if (bestAttackTarget) score += 6;  // 普攻命中可减 1 小回合技能冷却
+        return score;
+    }
+
+    // v18.47：斯巴达的「盾击 + 移动 + 普攻」顺序规划。
+    // 约束：一回合最多移动 1 格；盾击不消耗攻击次数；普攻是 range2 单体，不眩晕。
+    // 令 S=起点、D=移动终点，盾击位置 B 与普攻位置 A 只能是 S/D：
+    //   B=S,A=S：原地盾击+普攻（之后若还有移动次数可再走位）
+    //   B=D,A=D：先移动，再盾击+普攻
+    //   B=S,A=D：先盾击 → 移动 → 普攻
+    //   B=D,A=S：先普攻 → 移动 → 盾击
+    // 盾击/普攻的先后不影响最终伤害/眩晕（两者都会结算），所以只需枚举 B/A 组合并选择最优执行顺序。
+    function spartanBashDamageTo(enemy) {
+        let d = 1;
+        d = Math.max(0, d - (enemy.magicShieldValue || 0) - (enemy.shieldValue || 0));
+        return d;
+    }
+    function spartanBashControlValue(enemy, unit) {
+        if (typeof isControlImmune === 'function' && isControlImmune(enemy, { type: 'stun', turns: 2 })) return 0;
+        let v = 10 + Math.min(40, aiEvaluateThreat(enemy, unit.side)) * 0.5;
+        if ((enemy.dmgValue || 0) >= 2 || aiUnitRange(enemy) >= 2) v += 5;
+        if ((enemy.stun || 0) > 0) v *= 0.35;  // 已眩晕：只算伤害
+        return v;
+    }
+    function spartanAttackCandidates(unit, attackPos) {
+        const cells = spartanAttackCells(unit, attackPos.row, attackPos.col);
+        return gameState.units.filter(e => e && e.side !== unit.side && e.life > 0 && !e.isMirror
+            && cells.some(c => c.row === e.row && c.col === e.col));
+    }
+    function spartanCombatScore(unit, bashPos, attackPos, attackTarget) {
+        const bashCells = spartanBashCells(unit, bashPos.row, bashPos.col);
+        const target = attackTarget || null;
+        let score = 0;
+        let bashCount = 0;
+        for (const e of gameState.units) {
+            if (!e || e.side === unit.side || e.life <= 0 || e.isMirror) continue;
+            const inBash = bashCells.some(c => c.row === e.row && c.col === e.col);
+            const isTarget = !!target && target.id === e.id;
+            if (!inBash && !isTarget) continue;
+            if (inBash) bashCount++;
+            const bashDmg = inBash ? spartanBashDamageTo(e) : 0;
+            let attackDmg = 0;
+            if (isTarget) {
+                const pseudo = { ...unit, row: attackPos.row, col: attackPos.col, attacksLeftThisTurn: 1 };
+                attackDmg = Math.max(0, aiEstimateDamage(pseudo, e));
+            }
+            const total = bashDmg + attackDmg;
+            const threat = aiEvaluateThreat(e, unit.side);
+            if (total >= e.life) {
+                score += 15 + Math.min(30, threat) * 0.2;
+                if (e.bountyLevel) score += e.bountyLevel * 6;
+            } else {
+                if (inBash) score += spartanBashControlValue(e, unit);
+                score += Math.min(total, e.life) * 1.2;
+                if (e.bountyLevel) score += e.bountyLevel * 4;
+            }
+        }
+        if (bashCount >= 2) score += (bashCount - 1) * 8;
+        if (target) score += 6;  // 普攻减 1 小回合技能冷却
+        return score;
+    }
+    function spartanCombatPlan(unit, bashPos, attackPos) {
+        const bashCells = spartanBashCells(unit, bashPos.row, bashPos.col);
+        const bashKills = new Set();
+        for (const e of gameState.units) {
+            if (!e || e.side === unit.side || e.life <= 0 || e.isMirror) continue;
+            if (bashCells.some(c => c.row === e.row && c.col === e.col) && spartanBashDamageTo(e) >= e.life) bashKills.add(e.id);
+        }
+        let bestTarget = null;
+        let bestScore = spartanCombatScore(unit, bashPos, attackPos, null);
+        for (const e of spartanAttackCandidates(unit, attackPos)) {
+            if (bashKills.has(e.id)) continue;  // 盾击已能打死，普攻应换目标/保留
+            const score = spartanCombatScore(unit, bashPos, attackPos, e);
+            if (score > bestScore + 0.01) { bestScore = score; bestTarget = e; }
+        }
+        return { score: bestScore, bashPos: { ...bashPos }, attackPos: { ...attackPos }, attackTarget: bestTarget };
+    }
+    function spartanMoveDestinations(unit) {
+        const out = [{ row: unit.row, col: unit.col }];
+        if (unit.moved || (unit.movesLeftThisTurn || 0) <= 0) return out;
+        for (const [dr, dc] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+            const nr = unit.row + dr, nc = unit.col + dc;
+            if (nr < 0 || nr > 4 || nc < 0 || nc > 2) continue;
+            if (unit.side === SIDE_PLAYER0 ? nr < 1 : nr > 3) continue;
+            if (unit.shaLinBindTurn > 0 && (nr !== unit.shaLinBindRow || nc !== unit.shaLinBindCol)) continue;
+            if (!canAddUnit(nr, nc, unit.side) || hasBlockingEnemyAt(nr, nc, unit.side, unit)) continue;
+            out.push({ row: nr, col: nc });
+        }
+        return out;
+    }
+    function bestSpartanTurnPlan(unit) {
+        if (!unit) return null;
+        const S = { row: unit.row, col: unit.col };
+        const plans = [];
+        const stay = spartanCombatPlan(unit, S, S);
+        stay.moveDest = S; stay.order = 'stay';
+        plans.push(stay);
+        if (!unit.moved && (unit.movesLeftThisTurn || 0) > 0) {
+            for (const D of spartanMoveDestinations(unit)) {
+                if (D.row === S.row && D.col === S.col) continue;
+                const moveFirst = spartanCombatPlan(unit, D, D);
+                moveFirst.moveDest = D; moveFirst.order = 'move-bash-attack';
+                plans.push(moveFirst);
+                const bashFirst = spartanCombatPlan(unit, S, D);
+                bashFirst.moveDest = D; bashFirst.order = 'bash-move-attack';
+                plans.push(bashFirst);
+                const attackFirst = spartanCombatPlan(unit, D, S);
+                attackFirst.moveDest = D; attackFirst.order = 'attack-move-bash';
+                plans.push(attackFirst);
+            }
+        }
+        let best = null;
+        for (const p of plans) {
+            if (!best || p.score > best.score + 0.01) best = p;
+        }
+        return best;
+    }
+
+    async function aiTrySpartanBashMove(unit, myGameId) {
+        if (!unit || unit.cardName !== "斯巴达") return false;
+        if (unit.skillUsedThisTurn || unit.silenced > 0 || unit.skillCooldown > 0 || (unit.eagleEyeTurns || 0) > 0) return false;
+        const plan = bestSpartanTurnPlan(unit);
+        if (!plan) return false;
+        const S = { row: unit.row, col: unit.col };
+        const gameAlive = () => aiGameId === myGameId;
+        let bashDone = false, attackDone = false, moveDone = false;
+        let actualAttackPos = plan.attackPos;
+        const bashAt = async () => {
+            if (bashDone || !gameAlive()) return false;
+            bashDone = true;
+            return await aiTrySkill(unit, myGameId);
+        };
+        const moveTo = async (dest) => {
+            if (moveDone || !gameAlive()) return false;
+            moveDone = true;
+            if (!dest || (dest.row === unit.row && dest.col === unit.col)) return true;
+            return await tryMoveUnit(unit, dest.row, dest.col);
+        };
+        const attackFrom = async (pos) => {
+            if (attackDone || !gameAlive()) return false;
+            attackDone = true;
+            const useTarget = plan.attackTarget && pos
+                && pos.row === plan.attackPos.row && pos.col === plan.attackPos.col
+                ? plan.attackTarget : null;
+            return await aiTryAttack(unit, myGameId, useTarget ? { preferredTarget: useTarget } : {});
+        };
+        let acted = false;
+
+        if (plan.order === 'move-bash-attack') {
+            const moved = await moveTo(plan.moveDest);
+            if (moved) { actualAttackPos = { row: unit.row, col: unit.col }; acted = true; }
+            else { actualAttackPos = S; }
+            if (await bashAt()) acted = true;
+            if (await attackFrom(actualAttackPos)) acted = true;
+        } else if (plan.order === 'bash-move-attack') {
+            if (await bashAt()) acted = true;
+            const moved = await moveTo(plan.moveDest);
+            actualAttackPos = moved ? { row: unit.row, col: unit.col } : S;
+            if (await attackFrom(actualAttackPos)) acted = true;
+        } else if (plan.order === 'attack-move-bash') {
+            actualAttackPos = S;
+            if (await attackFrom(actualAttackPos)) acted = true;
+            const moved = await moveTo(plan.moveDest);
+            if (moved) acted = true;
+            if (await bashAt()) acted = true;
+        } else {
+            actualAttackPos = S;
+            if (await bashAt()) acted = true;
+            if (await attackFrom(actualAttackPos)) acted = true;
+            // 原地盾击/普攻后若还有移动次数，用默认移动 AI 做一次收尾走位（不改变本回合已结算的伤害/眩晕）
+            if (gameAlive() && !unit.moved && (unit.movesLeftThisTurn || 0) > 0) {
+                if (await aiTryMove(unit, myGameId)) acted = true;
+            }
+        }
+        return acted;
+    }
+
     // ========== AI 使用单位阶段 ==========
+    // 常规顺序：技能 → 攻击 → 移动。成功一个立即返回 true（外层每轮重排）。
+    // 也用作大师行动表「一条都执行不了」时的兜底，避免整回合空转。
+    async function aiTryUnitsSequential(side, myGameId) {
+        const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
+        myUnits.sort((a, b) => {
+            const aCan = (a.attacksLeftThisTurn > 0 || (!a.moved && ((a.movesLeftThisTurn || 0) > 0 || (a.cardName === "风女" && a.windGirlFreeMoveAvailable && !a.windGirlFreeMoveUsed)))) && a.stun === 0 && !a.isCharging && !a.superCharging && !a.isSweepCharging && !a.motCharging;
+            const bCan = (b.attacksLeftThisTurn > 0 || (!b.moved && ((b.movesLeftThisTurn || 0) > 0 || (b.cardName === "风女" && b.windGirlFreeMoveAvailable && !b.windGirlFreeMoveUsed)))) && b.stun === 0 && !b.isCharging && !b.superCharging && !b.isSweepCharging && !b.motCharging;
+            if (aCan && !bCan) return -1;
+            if (!aCan && bCan) return 1;
+            return b.dmgValue - a.dmgValue;
+        });
+        for (let unit of myUnits) {
+            if (aiGameId !== myGameId) return false;
+            if (unit.stun > 0 || unit.isCharging || unit.superCharging || unit.isSweepCharging || unit.motCharging) continue;
+            // v18.21：斯巴达先走到能多罩住敌人的位置，再盾击，再普攻。
+            if (unit.cardName === "斯巴达") {
+                if (await aiTrySpartanBashMove(unit, myGameId)) { await aiSleep(300); return true; }
+            }
+            // 技能（骑士优先：秒杀应先用技能再普攻，否则普攻消耗攻击次数后秒杀 preCheck 拒绝）
+            {
+                const _cardDef = CARD_LIBRARY.find(c => c.name === unit.cardName);
+                const _skDef = _cardDef && _cardDef.skill ? SKILL_DEFS[_cardDef.skill] : null;
+                const _ignoresBlind = _skDef && _skDef.ignoresBlind;
+                const trySkillFirst = _cardDef && unit.attacksLeftThisTurn > 0 && (
+                    (_cardDef.skill === 'knightExecute' && !unit.knightSkillUsed)
+                    || AI_PRE_ATTACK_SKILLS.has(_cardDef.skill)
+                );
+                if (trySkillFirst || unit.attacksLeftThisTurn <= 0) {
+                    if (!unit.skillUsedThisTurn && !unit._aiSkillTried && unit.silenced <= 0 && unit.skillCooldown <= 0 && ((unit.eagleEyeTurns || 0) <= 0 || !!_ignoresBlind)) {
+                        if (await aiTrySkill(unit, myGameId)) { await aiSleep(300); return true; }
+                    }
+                }
+            }
+            if (aiGameId !== myGameId) return false;
+            // v18.02：剑客类 AOE 单位先判断「前进 1 格后是否多覆盖目标」，值得则先走再打
+            if (AI_PRE_ATTACK_MOVE_UNITS.has(unit.cardName)) {
+                if (await aiTryAoeMoveThenAttack(unit, myGameId)) { await aiSleep(300); return true; }
+            }
+            if (aiGameId !== myGameId) return false;
+            // 攻击（琴魔/炽炎射手蓄力中或琴魔释放回合不能攻击）
+            const cantAttackNonMaster = unit.qinmoCharging || unit.qinmoReleaseTurn || unit.blazeCharging;
+            if (!cantAttackNonMaster && unit.attacksLeftThisTurn > 0) {
+                if (await aiTryAttack(unit, myGameId)) { await aiSleep(300); return true; }
+            }
+            if (aiGameId !== myGameId) return false;
+            // 骑士秒杀未用且仍有攻击次数：普攻后补一次技能尝试
+            {
+                const _cardDef2 = CARD_LIBRARY.find(c => c.name === unit.cardName);
+                if (_cardDef2 && _cardDef2.skill === 'knightExecute' && !unit.knightSkillUsed && unit.attacksLeftThisTurn > 0) {
+                    if (!unit.skillUsedThisTurn && !unit._aiSkillTried && unit.silenced <= 0 && unit.skillCooldown <= 0 && ((unit.eagleEyeTurns || 0) <= 0)) {
+                        if (await aiTrySkill(unit, myGameId)) { await aiSleep(300); return true; }
+                    }
+                }
+            }
+            if (aiGameId !== myGameId) return false;
+            // 移动
+            if (!unit.moved && ((unit.movesLeftThisTurn || 0) > 0 || (unit.cardName === "风女" && unit.windGirlFreeMoveAvailable && !unit.windGirlFreeMoveUsed))) {
+                if (await aiTryMove(unit, myGameId)) { await aiSleep(200); return true; }
+            }
+        }
+        return false;
+    }
+
     async function aiUseUnits(myGameId) {
         const side = aiSide;
         let acted = true, iter = 0;
@@ -2282,9 +1606,9 @@
             if (aiGameId !== myGameId) return;
 
             // ── 大师全局行动优化：评估所有单位所有行动，按价值排序执行，每步重新评估 ──
-            if (aiIsMaster()) {
+            // v17.89 诊断开关：window.__aiMasterSequential=true 时让 master 走常规单位循环（AI基准旧结论：常规循环+大师参数明显强于大师行动表）
+            if (aiIsMaster() && window.__aiMasterSequential !== true) {
                 const actions = aiMasterEvaluateAllActions(side);
-                if (actions.length === 0) break;
                 let found = false;
                 for (let act of actions) {
                     if (aiGameId !== myGameId) return;
@@ -2294,7 +1618,10 @@
                     if (act.type === 'skill') {
                         success = await aiTrySkill(unit, myGameId);
                     } else if (act.type === 'attack' && unit.attacksLeftThisTurn > 0) {
-                        success = await aiTryAttack(unit, myGameId);
+                        // v17.89 Batch 1：只对「评分已判定能击杀」的目标强制一致性；普通消耗/攻城仍让执行层临场选择，
+                        // 避免上一轮全量强制目标导致 master 胜率下降。A/B 可设 window.__aiBatch1=false 关闭。
+                        const killTarget = aiBatch1Enabled() && act.target && aiEstimateDamage(unit, act.target) >= act.target.life ? act.target : null;
+                        success = await aiTryAttack(unit, myGameId, { preferredTarget: killTarget, forceBase: act.base });
                     } else if (act.type === 'move' && !unit.moved && ((unit.movesLeftThisTurn || 0) > 0 || (unit.cardName === "风女" && unit.windGirlFreeMoveAvailable && !unit.windGirlFreeMoveUsed))) {
                         success = await aiTryMove(unit, myGameId);
                     }
@@ -2304,56 +1631,15 @@
                         break; // 每步重新评估（懂得变通）
                     }
                 }
-                if (!found) break; // 所有行动均不可执行
+                if (found) continue;
+                // v17.35：行动表里一条都执行不了时不能直接结束回合（旧实现 break，master 整回合空转）。
+                // 退回常规顺序逐单位尝试：有单位能动就一定动，避免「评估更聪明、出手更少」。
+                if (await aiTryUnitsSequential(side, myGameId)) acted = true;
                 continue;
             }
 
             // ── 常规路径（非大师难度）：按固定顺序遍历单位 ──
-            const myUnits = gameState.units.filter(u => u.side === side && u.life > 0);
-            myUnits.sort((a, b) => {
-                const aCan = (a.attacksLeftThisTurn > 0 || (!a.moved && ((a.movesLeftThisTurn || 0) > 0 || (a.cardName === "风女" && a.windGirlFreeMoveAvailable && !a.windGirlFreeMoveUsed)))) && a.stun === 0 && !a.isCharging && !a.superCharging && !a.isSweepCharging && !a.motCharging;
-                const bCan = (b.attacksLeftThisTurn > 0 || (!b.moved && ((b.movesLeftThisTurn || 0) > 0 || (b.cardName === "风女" && b.windGirlFreeMoveAvailable && !b.windGirlFreeMoveUsed)))) && b.stun === 0 && !b.isCharging && !b.superCharging && !b.isSweepCharging && !b.motCharging;
-                if (aCan && !bCan) return -1;
-                if (!aCan && bCan) return 1;
-                return b.dmgValue - a.dmgValue;
-            });
-            for (let unit of myUnits) {
-                if (aiGameId !== myGameId) return;
-                if (unit.stun > 0 || unit.isCharging || unit.superCharging || unit.isSweepCharging || unit.motCharging) continue;
-                // 技能（骑士优先：秒杀应先用技能再普攻，否则普攻消耗攻击次数后秒杀 preCheck 拒绝）
-                {
-                    const _cardDef = CARD_LIBRARY.find(c => c.name === unit.cardName);
-                    const _skDef = _cardDef && _cardDef.skill ? SKILL_DEFS[_cardDef.skill] : null;
-                    const _ignoresBlind = _skDef && _skDef.ignoresBlind;
-                    const trySkillFirst = _cardDef && _cardDef.skill === 'knightExecute' && !unit.knightSkillUsed && unit.attacksLeftThisTurn > 0;
-                    if (trySkillFirst || unit.attacksLeftThisTurn <= 0) {
-                        if (!unit.skillUsedThisTurn && !unit._aiSkillTried && unit.silenced <= 0 && unit.skillCooldown <= 0 && ((unit.eagleEyeTurns || 0) <= 0 || !!_ignoresBlind)) {
-                            if (await aiTrySkill(unit, myGameId)) { acted = true; await aiSleep(300); break; }
-                        }
-                    }
-                }
-                if (aiGameId !== myGameId) return;
-                // 攻击（琴魔/炽炎射手蓄力中或琴魔释放回合不能攻击）
-                const cantAttackNonMaster = unit.qinmoCharging || unit.qinmoReleaseTurn || unit.blazeCharging;
-                if (!cantAttackNonMaster && unit.attacksLeftThisTurn > 0) {
-                    if (await aiTryAttack(unit, myGameId)) { acted = true; await aiSleep(300); break; }
-                }
-                if (aiGameId !== myGameId) return;
-                // 骑士秒杀未用且仍有攻击次数：普攻后补一次技能尝试
-                {
-                    const _cardDef2 = CARD_LIBRARY.find(c => c.name === unit.cardName);
-                    if (_cardDef2 && _cardDef2.skill === 'knightExecute' && !unit.knightSkillUsed && unit.attacksLeftThisTurn > 0) {
-                        if (!unit.skillUsedThisTurn && !unit._aiSkillTried && unit.silenced <= 0 && unit.skillCooldown <= 0 && ((unit.eagleEyeTurns || 0) <= 0)) {
-                            if (await aiTrySkill(unit, myGameId)) { acted = true; await aiSleep(300); break; }
-                        }
-                    }
-                }
-                if (aiGameId !== myGameId) return;
-                // 移动
-                if (!unit.moved && ((unit.movesLeftThisTurn || 0) > 0 || (unit.cardName === "风女" && unit.windGirlFreeMoveAvailable && !unit.windGirlFreeMoveUsed))) {
-                    if (await aiTryMove(unit, myGameId)) { acted = true; await aiSleep(200); break; }
-                }
-            }
+            if (await aiTryUnitsSequential(side, myGameId)) acted = true;
         }
     }
 
@@ -2369,14 +1655,20 @@
         aiSkipAttackIds = new Set();
         gameState.units.forEach(u => { u._aiSkillTried = false; });
 
-        // ── 大师策略引擎初始化：检测阶段/节奏/策略，分析敌方 ──
-        if (aiIsMaster()) {
-            aiMasterSelectStrategy(aiSide);
-            addLog(trText(`🤖 👑 大师策略：${aiMasterPhase} / ${aiMasterTempoState} / ${aiMasterMode}`, `🤖 👑 master strategy: ${aiMasterPhase} / ${aiMasterTempoState} / ${aiMasterMode}`));
-        }
-
-        renderUI();
+        // 整个 AI 回合（含大师策略初始化与首次渲染）纳入 try：任何异常都进入兜底强制切回合，
+        // 避免异常导致 aiActing 未管理 / 回合永久卡在 AI 侧（玩家可误操作 AI 单位、界面无"思考中"）
         try {
+            // ── 大师策略引擎初始化：检测阶段/节奏/策略，分析敌方 ──
+            if (aiIsMaster()) {
+                aiMasterSelectStrategy(aiSide);
+                // v16.36：策略枚举汉化（原样输出 opening/even/tempo 等内部英文值到中文日志）
+                const zhPhase = ({ opening: '开局', midgame: '中期', endgame: '残局' })[aiMasterPhase] || aiMasterPhase;
+                const zhTempo = ({ ahead: '优势', even: '均势', behind: '劣势' })[aiMasterTempoState] || aiMasterTempoState;
+                const zhMode = ({ tempo: '节奏', aggro: '强攻', control: '控制', race: '竞速', defend: '防守' })[aiMasterMode] || aiMasterMode;
+                addLog(trText(`🤖 👑 大师策略：${zhPhase} / ${zhTempo} / ${zhMode}`, `🤖 👑 master strategy: ${aiMasterPhase} / ${aiMasterTempoState} / ${aiMasterMode}`));
+            }
+
+            renderUI();
             await aiSleep(600);
             if (aiGameId !== myGameId) return;
             await aiPlaceCards(myGameId);
@@ -2386,6 +1678,12 @@
             if (aiGameId !== myGameId) return;
             // AI 自动激活装备主动技能（碎镜等）
             aiActivateEquipmentSkills(aiSide);
+            // v17.91 Batch 2：master/expert 回合开始规划终局攻城/击杀分配
+            if (aiIsMasterTier()) aiMasterPlusBeginTurn(aiSide);
+            // v17.93 Batch 4：master/expert 回合级攻击分配
+            if (aiMasterPlannerEnabled()) aiMasterPlannerBeginTurn(aiSide);
+            // v17.94 Batch 5：回合级战略模式（race=推进拆城 / trade=换血）
+            aiMasterPlanMode = aiMasterStrategyEnabled() ? aiMasterPlanSelect(aiSide) : 'trade';
             await aiUseUnits(myGameId);
             if (aiGameId !== myGameId) return;
             renderUI();
@@ -2395,21 +1693,37 @@
             clearSkillTarget();
             gameState.selectedCardIdx = -1;
             gameState.selectedUnitId = null;
+            // v16.45：aiActing 保持到 endTurn 内部——AI 自己的预牌/弃牌/确认仍需自动完成；
+            // 切到人类回合时由 startTurn 顶部的「人类回合先释放 AI 锁」统一收尾。
             await endTurn();
+            // v18.41：endTurn 被残留弹窗/等待态拦住时不会切回合；强制收尾，避免 AI 侧卡死
+            if (aiGameId === myGameId && typeof aiSide === 'number' && gameState.turn === aiSide
+                && typeof forceEndStuckAITurn === 'function') {
+                await forceEndStuckAITurn('endTurn 未切换回合');
+            }
         } catch(e) {
             console.error('AI 回合执行错误:', e);
             clearSkillTarget();
             gameState.selectedCardIdx = -1;
             gameState.selectedUnitId = null;
-            // 兜底：异常也强制过回合，避免回合永久卡在 AI 侧
+            // 兜底：异常也强制过回合，避免回合永久卡在 AI 侧。
+            // 注意：AI 回合执行期间 aiActing 恒为 true，原 `!aiActing` 条件永假导致兜底从不触发，
+            // 回合会卡在 AI 侧且 aiActing 被 finally 重置为 false → 玩家可误操作 AI 单位、界面无"思考中"
             try {
-                if (aiGameId === myGameId && gameState.turn === aiSide && !aiActing) {
-                    await endTurn();
+                if (aiGameId === myGameId && gameState.turn === aiSide) {
+                    // v18.41：统一走强制收尾（清残留弹窗/等待态后再 endTurn）
+                    if (typeof forceEndStuckAITurn === 'function') {
+                        await forceEndStuckAITurn('AI 回合执行异常: ' + (e && e.message ? e.message : e));
+                    } else {
+                        // v16.45：异常兜底也保持 AI 锁到 endTurn 内部，人类回合由 startTurn 顶部释放
+                        await endTurn();
+                    }
                 }
             } catch(e2) {
                 console.error('AI 回合兜底结束回合也失败:', e2);
+                // 先清除 AI 方的 nerdJam，再切换回合（原实现先切 turn 再按 gameState.turn 清除，清的是对方回合的状态）
+                gameState.nerdJamPending[aiSide] = false;
                 gameState.turn = 1 - aiSide;
-                gameState.nerdJamPending[gameState.turn] = false;
                 gameState.selectedCardIdx = -1;
                 gameState.selectedUnitId = null;
                 renderUI();

@@ -1,42 +1,10 @@
-# ========== 黑暗中世纪 · 语法检查脚本 ==========
-# 逐个检查全部 JS 文件（需安装 Node.js），每次修改后一键执行
-# 用法：在 Attention 目录运行  ./check.ps1  （或 powershell -File Attention/check.ps1）
-# 注意：脚本位于 Attention/ 子目录，游戏根目录为其父目录
-
-$ErrorActionPreference = 'Continue'
-Set-Location -Path (Split-Path -Parent $PSScriptRoot)   # 切换到游戏根目录（Attention 的父目录），保证相对路径可用
-$files = @(
-    'js/i18n.js',
-    'js/cards.js',
-    'js/game-state.js',
-    'js/battle-engine.js',
-    'js/skill-charge.js',
-    'js/skill-active.js',
-    'js/skill-config.js',
-    'js/game-flow.js',
-    'js/equipment.js',
-    'js/decks.js',
-    'js/targeting.js',
-    'js/ui.js',
-    'js/ui-overlay.js',
-    'js/ai.js',
-    'js/network.js',
-    'js/main.js'
-)
-
-$failed = 0
-foreach ($f in $files) {
-    node --check $f 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Output ("OK    " + $f)
-    } else {
-        Write-Output ("FAIL  " + $f)
-        $failed++
-    }
+# 语法检查：play/js 下全部 JS 文件（由 AI 维护，自动枚举）
+$root = Split-Path -Parent $PSScriptRoot
+$fail = 0; $count = 0
+Get-ChildItem -Path (Join-Path $root "play/js") -Filter *.js | ForEach-Object {
+    $count++
+    node --check $_.FullName 2>$null
+    if ($LASTEXITCODE -ne 0) { Write-Host "SYNTAX FAIL: $($_.Name)" -ForegroundColor Red; $fail++ }
 }
-Write-Output ""
-if ($failed -eq 0) {
-    Write-Output ("全部通过：" + $files.Count + " 个文件无语法错误")
-} else {
-    Write-Output ("存在语法错误的文件数：" + $failed)
-}
+Write-Host "检查完成：$count 个文件，失败 $fail 个"
+if ($fail -gt 0) { exit 1 }

@@ -6,3 +6,9 @@ Thumbs.db
 
 # 依赖与构建产物
 node_modules/
+# 开发临时脚本（AI 会话生成，勿提交）
+_tmp_*.js
+_probe_*.js
+_impl_*.js
+_vm_*.js
+_fin_*.js

@@ -3,56 +3,138 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <!-- v18.70：旧首页/旧书签仍可能带 /play/index.html?v=旧版本；进入游戏后立即把地址栏规范为 /play/。
+         只改地址显示，不重载页面，也不依赖 CDN 缓存是否已刷新。 -->
+    <script>
+    (function () {
+        try {
+            if (!/^https?:$/.test(location.protocol)) return;
+            if (!/\/play\/index\.html$/.test(location.pathname)) return;
+            history.replaceState(null, '', '/play/' + (location.hash || ''));
+        } catch (e) { /* 地址栏规范化失败不影响游戏 */ }
+    })();
+    </script>
     <meta name="theme-color" content="#0f0a06">
+    <!-- v17.72：手机浏览器强制「桌面网站」时布局视口约 980~1280 宽、2000+ 高，
+         与电脑的差异只剩「桌面规则按 100dvh 拉伸」这一条，已由 style.css 的
+         @media (min-width: 769px) and (max-aspect-ratio: 4/5) 兜住，不再按设备/UA 打标记。
+         这样手机桌面模式与电脑走完全相同的样式，不再有手机专属布局。 -->
     <meta name="description" content="黑暗中世纪1.01 - 双人对战回合制战棋卡牌游戏">
-    <title>黑暗中世纪1.01 - 双人对战战棋</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="stylesheet" href="css/style.css">
+    <title>黑暗中世纪</title>
+    <!-- v16.53：内联 SVG favicon（暗黑背景 + 金色长剑 + 紫色魔法环，无外部文件） -->
+    <link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='rgb(12,8,10)'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='rgb(212,168,71)' stroke-opacity='.38' stroke-width='2'/%3E%3Ccircle cx='32' cy='31' r='21' fill='none' stroke='rgb(139,92,246)' stroke-opacity='.4' stroke-width='2'/%3E%3Cellipse cx='32' cy='30' rx='11' ry='19' fill='rgb(124,58,237)' opacity='.18'/%3E%3Cpath d='M13 40C16 27 22 18 32 13M51 40C48 27 42 18 32 13' fill='none' stroke='rgb(167,139,250)' stroke-opacity='.6' stroke-width='1.8' stroke-linecap='round'/%3E%3Cpath d='M32 7 39 21 35.5 37 32 40 28.5 37 25 21Z' fill='rgb(232,196,116)' stroke='rgb(43,22,9)' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M32 9v29' stroke='rgb(255,248,216)' stroke-opacity='.75' stroke-width='1.6' stroke-linecap='round'/%3E%3Cpath d='M21 38q11 5 22 0l-1.5 5q-9.5 4-19 0Z' fill='rgb(212,168,71)' stroke='rgb(43,22,9)' stroke-width='2' stroke-linejoin='round'/%3E%3Crect x='29.2' y='43' width='5.6' height='10' rx='2.5' fill='rgb(42,22,14)' stroke='rgb(185,138,62)' stroke-width='1.8'/%3E%3Cpath d='M30.8 45v6M33.2 45v6' stroke='rgb(107,66,32)' stroke-width='1.4'/%3E%3Ccircle cx='32' cy='56' r='4' fill='rgb(154,92,255)' stroke='rgb(217,184,255)' stroke-width='1.5'/%3E%3Ccircle cx='30.8' cy='54.8' r='1.1' fill='rgb(255,255,255)' opacity='.9'/%3E%3Cpath d='M50 16l1 2.4 2.4 1-2.4 1-1 2.4-1-2.4-2.4-1 2.4-1Z' fill='rgb(255,217,138)' opacity='.9'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css?v=19.29">
 </head>
 <body>
-<div class="version-label">v1.01</div>
-<div class="game-container">
-    <div class="board-area"><div class="grid" id="gameGrid"></div></div>
-    <div class="right-panel">
-        <div class="info-bar">
-            <div class="player-card">&#128309; <span data-i18n="hud.blue">蓝方</span> &nbsp; &#10084;&#65039;<span id="p0Hp">10</span> &nbsp; &#128176;<span id="p0Mana">3</span>/15 &nbsp; &#127183;<span id="p0HandCount">0</span>/6</div>
+<main class="game-container">
+    <header class="battle-header">
+        <div class="info-bar" aria-label="对局状态">
+            <div class="player-card player-card-blue">
+                <span class="faction-name" data-i18n="hud.blue">蓝方</span>
+                <span class="faction-stat faction-hp" aria-label="生命">
+                    <span class="stat-icon">❤</span>
+                    <span class="stat-bar hp-bar"><i id="p0HpBar" class="stat-fill hp-fill" style="width:100%"></i></span>
+                    <b id="p0Hp">10</b>
+                </span>
+                <span class="faction-stat faction-mana" aria-label="费用">
+                    <span class="stat-icon">◈</span>
+                    <span class="stat-bar mana-bar"><i id="p0ManaBar" class="stat-fill mana-fill" style="width:20%"></i></span>
+                    <b id="p0Mana">3</b><small>/15</small>
+                </span>
+            </div>
             <div class="turn-indicator" id="turnText"><span data-i18n="turn.blue">🔽 蓝方回合</span></div>
-            <div class="player-card">&#128308; <span data-i18n="hud.red">红方</span> &nbsp; &#10084;&#65039;<span id="p1Hp">10</span> &nbsp; &#128176;<span id="p1Mana">3</span>/15 &nbsp; &#127183;<span id="p1HandCount">0</span>/6</div>
+            <div class="player-card player-card-red">
+                <span class="faction-name" data-i18n="hud.red">红方</span>
+                <span class="faction-stat faction-hp" aria-label="生命">
+                    <span class="stat-icon">❤</span>
+                    <span class="stat-bar hp-bar"><i id="p1HpBar" class="stat-fill hp-fill" style="width:100%"></i></span>
+                    <b id="p1Hp">10</b>
+                </span>
+                <span class="faction-stat faction-mana" aria-label="费用">
+                    <span class="stat-icon">◈</span>
+                    <span class="stat-bar mana-bar"><i id="p1ManaBar" class="stat-fill mana-fill" style="width:20%"></i></span>
+                    <b id="p1Mana">3</b><small>/15</small>
+                </span>
+            </div>
+        </div>
+        <!-- v17.96：第 8 层战斗界面右上角的「湛月」标记，仅该层战斗时显示 -->
+        <div id="towerMark" class="tower-mark" aria-hidden="true">湛月</div>
+        <!-- v18.26：试炼塔战斗难度竖标；与两侧留白装饰使用同一套 fixed 定位/隐藏断点 -->
+        <div id="towerDifficulty" class="tower-difficulty" aria-live="polite"></div>
+    </header>
+    <section class="board-area" aria-label="战场"><div class="grid" id="gameGrid"></div></section>
+    <div class="right-panel">
+        <!-- v16.50：详情查看引导条（桌面右键 / 手机长按；点右侧按钮看完整说明） -->
+        <div class="detail-hint-bar" id="detailHintBar">
+            <span class="detail-hint-text">💡 <span class="detail-hint-desktop">🖱️ 右键点击</span><span class="detail-hint-mobile">👆 长按</span> 卡牌或单位，查看完整机制</span>
+            <button type="button" class="detail-help-btn" id="detailHelpBtn" aria-label="查看角色机制说明">机制说明</button>
         </div>
         <div class="hand-area">
-            <div class="hand-title"><span>&#128220; <span data-i18n="hud.hand">手牌</span></span>
-                <div><button class="test-mode-btn" id="testModeBtn">&#129514; <span data-i18n="hud.test">测试模式</span></button><button class="tutorial-btn" id="tutorialBtn">&#128214; <span data-i18n="hud.tutorial">教程</span></button><button class="pokedex-btn" id="poolBtn">&#128218; <span data-i18n="hud.pool">卡池</span></button><button class="pokedex-btn" id="pokedexBtn">&#128214; <span data-i18n="hud.pokedex">图鉴</span></button><button class="clear-hand-btn" id="clearHandBtn">&#10060; <span data-i18n="hud.clear">取消选中</span> <kbd class="kbd-hint">ESC</kbd></button></div>
+            <div class="hand-title"><span>&#128220; <span data-i18n="hud.hand">手牌</span></span><span id="handWaitHint" class="hand-wait-hint" hidden>⏳ 对方行动中…</span>
+                <div><button class="pokedex-btn" id="rankBtn" data-i18n="hud.rank">🏆 排行榜</button><button class="pokedex-btn" id="adminPanelBtn" style="display:none;">&#9881;&#65039; <span data-i18n="admin.btn">管理面板</span></button><button class="test-mode-btn" id="testModeBtn" style="display:none;">&#129514; <span data-i18n="hud.test">测试模式</span></button><button class="tutorial-btn" id="tutorialBtn">&#128214; <span data-i18n="hud.tutorial">教程</span></button><button class="pokedex-btn" id="poolBtn">&#128218; <span data-i18n="hud.pool">卡池</span></button><button class="pokedex-btn" id="pokedexBtn">&#128214; <span data-i18n="hud.pokedex">图鉴</span></button></div>
             </div>
             <div class="hand-cards" id="handCards"></div>
         </div>
+        <div class="flex-row"><button id="endTurnBtn">&#9889; <span data-i18n="hud.endTurn">结束回合</span></button><button id="equipmentShopBtn">&#9876;&#65039; <span data-i18n="hud.shop">装备商店</span></button><button id="resetGameBtn"><span id="resetGameBtnIcon">&#128260;</span> <span data-i18n="hud.reset">重新开局</span></button></div>
+        <div class="side-info-row">
         <div class="enemy-hand-area">
             <div class="enemy-hand-title"><span>&#127192; <span data-i18n="hud.enemyHand">敌方手牌</span></span><span id="enemyHandCount">0</span></div>
             <div class="enemy-hand-cards" id="enemyHandCards"></div>
         </div>
-        <div class="prepool-area"><div>&#127136; <span data-i18n="hud.prepool">预牌堆 (回合结束选一张加入手牌)</span></div><div class="prepool-list" id="prepoolList"></div></div>
-        <div class="flex-row"><button id="endTurnBtn">&#9889; <span data-i18n="hud.endTurn">结束回合 (喊"过")</span></button><button id="equipmentShopBtn">&#9876;&#65039; <span data-i18n="hud.shop">装备商店</span></button><button id="resetGameBtn">&#128260; <span data-i18n="hud.reset">重新开局</span></button></div>
-        <div class="shortcut-hints"><span><kbd class="kbd-hint">1-6</kbd><span data-i18n="hud.hint.select">选手牌</span></span><span><kbd class="kbd-hint">Alt+E</kbd><span data-i18n="hud.hint.skill">技能</span></span><span><kbd class="kbd-hint">Alt+Q</kbd><span data-i18n="hud.hint.discard">弃牌/撤回</span></span><span><kbd class="kbd-hint">ESC</kbd><span data-i18n="hud.hint.cancel">取消</span></span></div>
-        <div class="log" id="log"></div>
+        <div class="prepool-area"><div>&#127136; <span data-i18n="hud.prepool">预牌堆</span></div><div class="prepool-both" id="prepoolBoth"><div class="prepool-side blue"><div class="prepool-list" id="prepoolList0"></div><span class="prepool-side-label">🔵 蓝方</span></div><div class="prepool-side red"><div class="prepool-list" id="prepoolList1"></div><span class="prepool-side-label">🔴 红方</span></div></div></div>
+        </div>
+        <div class="shortcut-hints"><span><kbd class="kbd-hint" id="hudHintHand">1-6</kbd><span data-i18n="hud.hint.select">选手牌</span></span><span><kbd class="kbd-hint" id="hudHintSkill">Alt+E</kbd><span data-i18n="hud.hint.skill">技能</span></span><span><kbd class="kbd-hint" id="hudHintDiscard">Alt+Q</kbd><span data-i18n="hud.hint.discard">弃牌/撤回</span></span><span><kbd class="kbd-hint" id="hudHintCancel">ESC</kbd><span data-i18n="hud.hint.cancel">取消</span></span></div>
+        <div class="log" id="log"><div class="log-empty">— 暂无战报，开战后这里将记录每一步行动 —</div></div>
     </div>
+</main>
+
+<!-- v17.63：宽屏两侧留白装饰（左侧确认模式后显示、右侧下方标游戏名）。窄屏/竖屏自动隐藏，不影响布局与点击 -->
+<div class="side-deco side-deco-mode" id="sideModeDeco" aria-hidden="true">
+    <i class="side-deco-rule"></i>
+    <span class="side-deco-mode-copy"><span class="side-deco-mode-text" id="sideModeText"></span><span class="side-deco-mode-meta" id="sideModeMeta"></span></span>
+</div>
+<div class="side-deco side-deco-art" aria-hidden="true">
+    <span class="side-deco-art-en">DARK AGE SAGA</span>
+    <span class="side-deco-art-sub">MEDIEVAL TACTICS</span>
+</div>
+<div class="side-deco side-deco-title" id="sideTitleDeco" aria-hidden="true">
+    <span class="side-deco-title-cn">黑暗中世纪</span>
 </div>
 
 <!-- JS 模块加载顺序（依赖链：数据 → 状态 → 战斗 → 技能 → 流程 → 装备 → 目标 → UI → AI → 网络 → 入口）-->
-<!-- PeerJS 不在此同步加载：改为点击「远程联机」时按需动态注入（network.js loadPeerJS），避免 CDN 慢/不可达时阻塞整个页面启动 -->
-<script src="js/i18n.js"></script>
-<script src="js/cards.js"></script>
-<script src="js/game-state.js"></script>
-<script src="js/battle-engine.js"></script>
-<script src="js/skill-charge.js"></script>
-<script src="js/skill-active.js"></script>
-<script src="js/skill-config.js"></script>
-<script src="js/game-flow.js"></script>
-<script src="js/equipment.js"></script>
-<script src="js/decks.js"></script>
-<script src="js/targeting.js"></script>
-<script src="js/ui.js"></script>
-<script src="js/ui-overlay.js"></script>
-<script src="js/ai.js"></script>
-<script src="js/network.js"></script>
-<script src="js/main.js"></script>
+<!-- PeerJS 本地加载（v16.67）：js/peerjs.min.js 随页面同步加载，不再依赖 jsdelivr CDN；network.js loadPeerJS 检测到 Peer 已存在时直接返回 -->
+<script src="js/peerjs.min.js?v=19.29"></script>
+<script src="js/i18n.js?v=19.29"></script>
+<script src="js/dev-auth.js?v=19.29"></script>
+<script src="js/backend-auth.js?v=19.29"></script>  <!-- 后端验证：admin API + 玩家认证（正式版可移除） -->
+<script src="js/cards.js?v=19.29"></script>
+<script src="js/game-constants.js?v=19.29"></script>
+<script src="js/game-state.js?v=19.29"></script>
+<script src="js/experience.js?v=19.29"></script>  <!-- 体验层：设置/音效/触觉/个人时刻/成就（纯本机展示） -->
+<script src="js/battle-bounty.js?v=19.29"></script>
+<script src="js/battle-death.js?v=19.29"></script>
+<script src="js/battle-shield.js?v=19.29"></script>
+<script src="js/battle-engine.js?v=19.29"></script>
+<script src="js/skill-charge.js?v=19.29"></script>
+<script src="js/skill-active.js?v=19.29"></script>
+<script src="js/skill-config.js?v=19.29"></script>
+<script src="js/skill-effects.js?v=19.29"></script>
+<script src="js/game-flow.js?v=19.29"></script>
+<script src="js/game-flow-place.js?v=19.29"></script>
+<script src="js/game-flow-turn.js?v=19.29"></script>
+<script src="js/equipment.js?v=19.29"></script>
+<script src="js/decks.js?v=19.29"></script>
+<script src="js/targeting.js?v=19.29"></script>
+<script src="js/ui.js?v=19.29"></script>
+<script src="js/ui-overlay.js?v=19.29"></script>
+<script src="js/test-panel.js?v=19.29"></script>  <!-- 测试模式（正式版可移除） -->
+<script src="js/admin-panel.js?v=19.29"></script>  <!-- 管理员面板（正式版可移除） -->
+<script src="js/rank-score.js?v=19.29"></script>  <!-- 排行榜/成绩（正式版可移除） -->
+<script src="js/ui-panels.js?v=19.29"></script>
+<script src="js/ai-eval.js?v=19.29"></script>
+<script src="js/ai.js?v=19.29"></script>
+<script src="js/network.js?v=19.29"></script>
+<script src="js/roguelike.js?v=19.29"></script>
+<script src="js/main.js?v=19.29"></script>
 </body>
 </html>

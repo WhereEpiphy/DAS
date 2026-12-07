@@ -1,6 +1,7 @@
 # 简易 HTTP 服务器 (TcpListener) - 无需管理员权限
 $port = 8080
-$root = $PSScriptRoot
+# 服务游戏根目录（Attention 的父目录，含 play/ 与落地页 index.html）
+$root = Split-Path -Parent $PSScriptRoot
 
 # 获取本机局域网IP
 $ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.*' } | Select-Object -ExpandProperty IPAddress

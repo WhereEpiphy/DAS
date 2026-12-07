@@ -1,6 +1,6 @@
 # ========== 黑暗中世纪 · 正式版发布脚本 ==========
 # 把当前成熟版本拷贝到桌面 DAS 的正式版本目录（按既有文件夹格式）
-# 格式：C:\Users\WhereIt\Desktop\DAS\正式版本\1.01\<命名文件夹>\
+# 格式：<用户桌面>\DAS\正式版本\1.01\<命名文件夹>\
 # 命名规则：Dark Age Saga + 本次改动一句话总结（例如 "Dark Age Saga单位改名与界面卡顿优化"）
 # 用法：powershell -File Attention/publish.ps1 -FolderName "Dark Age Saga单位改名与界面卡顿优化"
 # 注意：脚本位于 Attention/ 子目录，游戏根目录为其父目录；发布的副本保留 Attention/（文档与脚本随行）
@@ -15,7 +15,7 @@ $attDir = $PSScriptRoot                        # Attention 目录（文档与开
 Set-Location -Path $gameRoot
 
 $src = $gameRoot
-$dasRoot = "C:\Users\WhereIt\Desktop\DAS"
+$dasRoot = Join-Path $env:USERPROFILE "Desktop\DAS"
 $versionDir = Join-Path $dasRoot "正式版本\1.01"
 $dest = Join-Path $versionDir $FolderName
 
